@@ -1,0 +1,26 @@
+name: Dependencies
+
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "**/Cargo.toml"
+      - Cargo.lock
+      - scripts/check_held_back.py
+      - scripts/held_back_allow.txt
+      - .github/workflows/deps.yml
+
+jobs:
+  held-back:
+    name: No held-back direct dependencies
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Check
+        run: python3 scripts/check_held_back.py

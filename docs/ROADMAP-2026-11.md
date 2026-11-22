@@ -19,16 +19,15 @@ Paths are relative to `crates/`. "Done" means the feature exists in the code, no
 
 Ordered by the same rule as the original Top 12, (value x relevance to this LAN) / effort. Details are in the sections below.
 
-1. **RE-01 remainder:** a CI check for held-back direct dependencies, with an allowlist. Nothing in `.github/workflows/` does this yet. Effort S.
-2. **FIX-08 remainder:** the `fixPath` template key, and filling the template `validation:` field (still `#[allow(dead_code)]` in `rikitikitavi-scanners/src/remediation.rs`) so `verify` can use it. Effort M.
-3. **FIX-10:** Synology hardening template and hand-curated lifecycle table. Effort S.
-4. **FIX-12:** IPP `printer-firmware-*` read and HP fix floor. Effort M.
-5. **NT-03 remainder:** exact DSM build tier, after the SSDP `desc-DSM-eth0.xml` lead is checked on the owner's NAS. Effort S/M.
-6. **FIX-13:** opt-in online UniFi firmware currency. `unifi firmware-check` is still a stub in `rikitikitavi/src/main.rs`. Effort M.
-7. **RE-06:** OSV.dev Debian as a runtime backport-aware oracle. Effort M.
-8. **NT-08 remainder:** HomePod and macOS currency. HomePod has no vendor fix table; skip it or mark `Inferred`.
-9. **Replace chrono:** RUSTSEC-2026-0543 marks it unmaintained (no vulnerability). It is ignored in `deny.toml`; move to `jiff` or `time` and drop the ignore. Effort M.
-10. **Stub subcommands:** `report` (beyond `--latest`), `init`, `update-db`, `aws` and `unifi devices|firmware-check|audit-controller|deploy|tui|report` only print a message. Their help now says so; implement or remove them.
+1. **FIX-08 remainder:** the `fixPath` template key, and filling the template `validation:` field (still `#[allow(dead_code)]` in `rikitikitavi-scanners/src/remediation.rs`) so `verify` can use it. Effort M.
+2. **FIX-10:** Synology hardening template and hand-curated lifecycle table. Effort S.
+3. **FIX-12:** IPP `printer-firmware-*` read and HP fix floor. Effort M.
+4. **NT-03 remainder:** exact DSM build tier, after the SSDP `desc-DSM-eth0.xml` lead is checked on the owner's NAS. Effort S/M.
+5. **FIX-13:** opt-in online UniFi firmware currency. `unifi firmware-check` is still a stub in `rikitikitavi/src/main.rs`. Effort M.
+6. **RE-06:** OSV.dev Debian as a runtime backport-aware oracle. Effort M.
+7. **NT-08 remainder:** HomePod and macOS currency. HomePod has no vendor fix table; skip it or mark `Inferred`.
+8. **Replace chrono:** RUSTSEC-2026-0543 marks it unmaintained (no vulnerability). It is ignored in `deny.toml`; move to `jiff` or `time` and drop the ignore. Effort M.
+9. **Stub subcommands:** `report` (beyond `--latest`), `init`, `update-db`, `aws` and `unifi devices|firmware-check|audit-controller|deploy|tui|report` only print a message. Their help now says so; implement or remove them.
 
 Not planned: the NT-09 Protect AI Key check (nothing on the LAN identifies one).
 
@@ -47,7 +46,7 @@ Lower priority. Details in [ROADMAP.md](ROADMAP.md#partly-done-or-not-started).
 
 | ID | Item | Code |
 |----|------|------|
-| RE-01 | reqwest 0.13.5 (`webpki-roots` feature dropped); authenticated UniFi client follows no redirects | `Cargo.toml`, `rikitikitavi-unifi/src/api.rs` |
+| RE-01 | reqwest 0.13.5 (`webpki-roots` feature dropped); authenticated UniFi client follows no redirects; weekly CI check for held-back direct dependencies | `Cargo.toml`, `rikitikitavi-unifi/src/api.rs`, `scripts/check_held_back.py`, `.github/workflows/deps.yml` |
 | NT-01 | Plex2Shell verdict below 1.43.3.10861 | `rikitikitavi-scanners/src/media_server.rs` |
 | NT-02, FIX-05 | Kasa fixed-firmware table per model and hw_ver; remediation is update, verify, segment | `rikitikitavi-scanners/src/kasa.rs` |
 | ID-01 | Reverse DNS via RFC 1918 resolvers | `rikitikitavi-network/src/rdns.rs` |
@@ -129,8 +128,7 @@ Related change not on this roadmap: dedup now drops only restatements (it used t
 - RE-02 Regenerate HA discovery tables: done (fa47075).
 - RE-04 endoflife.date `tvos` join: done with NT-08; `macos` is open (see NT-08).
 
-**RE-01: reqwest 0.13.1 held back. Partly done.** reqwest is at 0.13.5 and the authenticated UniFi client sets `Policy::none()`. Open: a CI check for held-back direct dependencies, with an allowlist, so this cannot recur silently. Effort S.
-[reqwest CHANGELOG](https://github.com/seanmonstar/reqwest/blob/master/CHANGELOG.md)
+- RE-01 reqwest held back at 0.13.1: done. `scripts/check_held_back.py` runs weekly and on manifest changes; exceptions go in `scripts/held_back_allow.txt`.
 
 **RE-06: OSV.dev Debian as a runtime backport-aware oracle. Not started.** Debian:12 openssh 1:9.2p1-2+deb12u3 returns 42 records (about 32 after the urgency filter). Debian:11, the gateway's base, returns only DLA/DSA advisories (2 for +deb11u3). For deb11, report "N Debian LTS advisories" as weaker evidence. Runtime and opt-in only: Ubuntu data is CC-BY-SA, Debian is unlicensed. Responses are capped at 32 MiB. Effort M.
 [OSV ecosystems](https://osv-vulnerabilities.storage.googleapis.com/ecosystems.txt) · [OSV data](https://google.github.io/osv.dev/data/) · [OSV FAQ](https://google.github.io/osv.dev/faq/)

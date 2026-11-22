@@ -1,0 +1,2 @@
+# Direct dependencies allowed to stay below their newest release.
+# One crate name per line, followed by "# reason". Read by check_held_back.py.

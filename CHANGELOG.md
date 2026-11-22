@@ -14,6 +14,9 @@
   Titles and fingerprints are unchanged.
 - The SSH key-exchange read collects the whole packet, and keeps one sent in
   the same segment as the identification line.
+- CI: a weekly job (`scripts/check_held_back.py`) fails when a direct dependency
+  is held below its newest release and is not listed in
+  `scripts/held_back_allow.txt`.
 
 ## 0.5.2 — 2026-11-18
 
