@@ -339,9 +339,7 @@ rikitikitavi unifi scan --insecure
   adds its own firmware check; `--site` selects the site (default `default`);
   `-o` writes the findings as JSON
 
-The other `unifi` subcommands (`devices`, `firmware-check`,
-`audit-controller`, `deploy`, `tui`, `report`) are placeholders: they print a
-pointer to `unifi scan` or "not yet implemented".
+`unifi firmware-check` is a placeholder that points at `unifi scan`.
 
 ### OCSF Export for AWS Security Lake
 
@@ -425,14 +423,11 @@ Commands:
   verify        Re-check findings from the last full scan on the affected hosts only
   fix-plan      Markdown fix checklist from the last full scan
   segment-plan  Markdown zone and allow-rule proposal from the last full scan
-  report        Print the last saved scan (--latest); other modes not yet implemented
+  report        Print the last saved scan, or write it to a file with --output
   unifi         UniFi controller commands (only `unifi scan` is implemented)
-  aws           AWS Security Lake commands (not yet implemented; every subcommand exits non-zero)
   modules       `modules list`, `modules info <id>`
   monitor       Passive WiFi monitoring (only in a `--features monitor` build)
   config        `config validate`, `config show` (secrets redacted)
-  init          Setup wizard (not yet implemented; points at config.example.yaml)
-  update-db     Update vulnerability databases (not yet implemented)
   version       Show version info (`--verbose` for system details)
 ```
 
@@ -534,9 +529,10 @@ rikitikitavi segment-plan [-o <PATH>]
 
 ### Report
 
-`rikitikitavi report --latest` prints the most recent saved scan. Without
-`--latest`, `report` only prints "not yet implemented"; `--format`, `--output`
-and `--attack-paths` are parsed but unused.
+`rikitikitavi report` prints the most recent saved full scan. With
+`--output <file>` it writes that scan to the file instead, in `--format`
+(`html` by default; `json`, `csv`, `ocsf` or `prometheus`), without scanning
+again. It exits non-zero when no scan is saved.
 
 > **Log level:** defaults to `warn` so the report stays readable; use
 > `--log-level info` for scan progress detail.

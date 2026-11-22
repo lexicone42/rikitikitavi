@@ -14,6 +14,13 @@
   Titles and fingerprints are unchanged.
 - The SSH key-exchange read collects the whole packet, and keeps one sent in
   the same segment as the identification line.
+- `report` writes the last saved scan to `--output` in `--format` (html, json,
+  csv, ocsf or prometheus) without scanning again. `--latest` is no longer
+  needed and is accepted as a no-op. `report --attack-paths`, which did
+  nothing, is removed. With no saved scan `report` now exits non-zero.
+- Removed the subcommands that only printed "not yet implemented": `aws`,
+  `init`, `update-db`, and `unifi devices`, `audit-controller`, `deploy`,
+  `tui` and `report`. `unifi firmware-check` stays as a placeholder.
 - CI: a weekly job (`scripts/check_held_back.py`) fails when a direct dependency
   is held below its newest release and is not listed in
   `scripts/held_back_allow.txt`.

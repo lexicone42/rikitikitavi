@@ -209,7 +209,6 @@ only:
     carries the CVE ids found on your network, which reveals something about the
     software you run. Lookup failures are ignored.
   - *UniFi controller*: only when configured (see below).
-  - *`update-db`*: not yet implemented; makes no network calls.
 
   The CISA KEV catalog, CISA Vulnrichment SSVC data, end-of-life dates, OUI
   registry and fingerprint databases are **embedded** as static snapshots

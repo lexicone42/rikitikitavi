@@ -12,7 +12,7 @@
 //   rikitikitavi modules list
 //
 // The structs below are trimmed copies. The real `Command` also has verify,
-// fix-plan, segment-plan, report, aws, init, config and update-db, and `Cli`
+// fix-plan, segment-plan, report and config, and `Cli`
 // has global --log-level and --log-format.
 
 use clap::{Parser, Subcommand, Args, ValueEnum};

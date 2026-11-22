@@ -53,7 +53,6 @@ async fn main() -> Result<()> {
     telemetry::init(log_level, cli.log_format);
 
     let loaded = config::load_config(cli.config.as_deref())?;
-    let app_config = &loaded.config;
 
     let result = match cli.command {
         Command::Scan(args) => cmd_scan(args, &loaded).await,
@@ -61,26 +60,17 @@ async fn main() -> Result<()> {
         Command::FixPlan(args) => cmd_fix_plan(&args),
         Command::SegmentPlan(args) => cmd_segment_plan(&args),
         #[cfg(feature = "tui")]
-        Command::Tui(args) => cmd_tui(args, app_config).await,
-        Command::Report(args) => {
-            cmd_report(&args, app_config);
-            Ok(())
-        }
+        Command::Tui(args) => cmd_tui(args, &loaded.config).await,
+        Command::Report(args) => cmd_report(&args),
         #[cfg(feature = "unifi")]
-        Command::Unifi(args) => cmd_unifi(args, app_config).await,
-        Command::Aws(args) => cmd_aws(args, app_config).await,
+        Command::Unifi(args) => cmd_unifi(args, &loaded.config).await,
         Command::Modules(args) => {
             cmd_modules(args);
-            Ok(())
-        }
-        Command::Init => {
-            cmd_init();
             Ok(())
         }
         Command::Config(args) => cmd_config(&args, &loaded),
         #[cfg(feature = "monitor")]
         Command::Monitor(args) => cmd_monitor(args).await,
-        Command::UpdateDb => cmd_update_db().await,
         Command::Version { verbose } => {
             cmd_version(verbose);
             Ok(())
@@ -1511,38 +1501,23 @@ async fn cmd_tui(
     Ok(())
 }
 
-fn cmd_report(args: &cli::ReportArgs, _app_config: &rikitikitavi_models::config::AppConfig) {
-    if args.latest {
-        let Some(history) = rikitikitavi_analysis::ScanHistory::new() else {
-            println!("Could not determine data directory.");
-            return;
-        };
-        match history.load_latest() {
-            Ok(Some(results)) => {
-                let results = backfill_report_cards(results);
-                println!(
-                    "Last scan: {} ({} findings)",
-                    results.scanned_at.format("%Y-%m-%d %H:%M:%S"),
-                    results.findings.len(),
-                );
-                println!();
-                if let Err(e) = tolerate_broken_pipe(print_cli_report(&results)) {
-                    eprintln!("{e}");
-                }
-            }
-            Ok(None) => {
-                println!("No saved scans found.");
-                println!("Run `rikitikitavi scan` first to generate scan history.");
-            }
-            Err(e) => {
-                println!("Failed to load scan history: {e}");
-            }
-        }
-    } else {
-        println!("Report generation not yet implemented.");
-        println!("Use `rikitikitavi report --latest` to view the most recent saved scan.");
-        println!("Or run `rikitikitavi scan --output results.json` to export.");
+/// Prints the last saved scan, or writes it to `--output`.
+fn cmd_report(args: &cli::ReportArgs) -> Result<()> {
+    use anyhow::Context as _;
+    let history = rikitikitavi_analysis::ScanHistory::new()
+        .context("could not determine the scan history directory")?;
+    let results = backfill_report_cards(latest_full_scan(&history)?);
+
+    if let Some(output) = args.output.as_ref() {
+        return write_report(args.format, &results, output, false);
     }
+    println!(
+        "Last scan: {} ({} findings)",
+        results.scanned_at.format("%Y-%m-%d %H:%M:%S"),
+        results.findings.len(),
+    );
+    println!();
+    tolerate_broken_pipe(print_cli_report(&results)).map_err(Into::into)
 }
 
 #[cfg(feature = "unifi")]
@@ -1576,32 +1551,9 @@ async fn cmd_unifi(
             )
             .await?;
         }
-        cli::UniFiCommand::Devices => {
-            println!("Device listing requires a controller connection.");
-            println!("Use `rikitikitavi unifi scan --controller <url>` with credentials first.");
-        }
         cli::UniFiCommand::FirmwareCheck => {
             println!("Firmware check requires a controller connection.");
             println!("Use `rikitikitavi unifi scan --controller <url>` with credentials.");
-        }
-        cli::UniFiCommand::AuditController => {
-            println!("Controller audit requires a controller connection.");
-            println!("Use `rikitikitavi unifi scan --controller <url>` with credentials.");
-        }
-        cli::UniFiCommand::Deploy {
-            host, persistent, ..
-        } => {
-            println!("Deploying to {host} (persistent={persistent})...");
-            println!("Deployment not yet implemented.");
-        }
-        cli::UniFiCommand::Tui { .. } => {
-            println!("UniFi TUI not yet implemented.");
-        }
-        cli::UniFiCommand::Report { output, format } => {
-            println!("Run `rikitikitavi unifi scan` first, then generate reports from the output.");
-            if let Some(path) = output {
-                println!("Would write {:?} report to {}", format, path.display());
-            }
         }
     }
     Ok(())
@@ -1739,20 +1691,6 @@ async fn cmd_unifi_scan(
     Ok(())
 }
 
-#[allow(clippy::unused_async)]
-async fn cmd_aws(
-    args: cli::AwsArgs,
-    _app_config: &rikitikitavi_models::config::AppConfig,
-) -> Result<()> {
-    let what = match args.command {
-        cli::AwsCommand::RegisterSource => "aws register-source".to_owned(),
-        cli::AwsCommand::Validate => "aws validate".to_owned(),
-        cli::AwsCommand::GeneratePolicy => "aws generate-policy".to_owned(),
-        cli::AwsCommand::Upload { path } => format!("aws upload {}", path.display()),
-    };
-    anyhow::bail!("{what}: not yet implemented")
-}
-
 fn cmd_modules(args: cli::ModulesArgs) {
     let registry = rikitikitavi_scanners::ScannerRegistry::new();
 
@@ -1780,11 +1718,6 @@ fn cmd_modules(args: cli::ModulesArgs) {
             }
         }
     }
-}
-
-fn cmd_init() {
-    println!("Interactive setup wizard not yet implemented.");
-    println!("Create a config.yaml file manually — see config.example.yaml for reference.");
 }
 
 fn cmd_config(args: &cli::ConfigArgs, loaded: &config::LoadedConfig) -> Result<()> {
@@ -1828,12 +1761,6 @@ fn redact_secret(secret: &mut Option<String>) {
     if secret.is_some() {
         *secret = Some("***REDACTED***".to_owned());
     }
-}
-
-#[allow(clippy::unused_async)]
-async fn cmd_update_db() -> Result<()> {
-    println!("Database update not yet implemented.");
-    Ok(())
 }
 
 #[cfg(feature = "monitor")]
@@ -2361,20 +2288,21 @@ mod tests {
         assert_eq!(msg, "not yet implemented: --interface, --upload");
     }
 
-    #[tokio::test]
-    async fn cmd_aws_is_unimplemented() {
-        use crate::{Cli, Command, cmd_aws};
+    /// The removed placeholder subcommands are rejected by the parser.
+    #[test]
+    fn removed_stub_subcommands_do_not_parse() {
+        use crate::Cli;
         use clap::Parser;
 
-        let cli = Cli::parse_from(["rikitikitavi", "aws", "validate"]);
-        let Command::Aws(args) = cli.command else {
-            panic!("expected aws command");
-        };
-        let msg = cmd_aws(args, &AppConfig::default())
-            .await
-            .unwrap_err()
-            .to_string();
-        assert_eq!(msg, "aws validate: not yet implemented");
+        for argv in [
+            &["rikitikitavi", "aws", "validate"][..],
+            &["rikitikitavi", "init"],
+            &["rikitikitavi", "update-db"],
+            &["rikitikitavi", "unifi", "deploy", "--host", "10.0.0.1"],
+        ] {
+            assert!(Cli::try_parse_from(argv).is_err(), "{argv:?} parsed");
+        }
+        assert!(Cli::try_parse_from(["rikitikitavi", "report", "--latest"]).is_ok());
     }
 
     #[test]

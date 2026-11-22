@@ -27,7 +27,6 @@ Ordered by the same rule as the original Top 12, (value x relevance to this LAN)
 6. **RE-06:** OSV.dev Debian as a runtime backport-aware oracle. Effort M.
 7. **NT-08 remainder:** HomePod and macOS currency. HomePod has no vendor fix table; skip it or mark `Inferred`.
 8. **Replace chrono:** RUSTSEC-2026-0543 marks it unmaintained (no vulnerability). It is ignored in `deny.toml`; move to `jiff` or `time` and drop the ignore. Effort M.
-9. **Stub subcommands:** `report` (beyond `--latest`), `init`, `update-db`, `aws` and `unifi devices|firmware-check|audit-controller|deploy|tui|report` only print a message. Their help now says so; implement or remove them.
 
 Not planned: the NT-09 Protect AI Key check (nothing on the LAN identifies one).
 

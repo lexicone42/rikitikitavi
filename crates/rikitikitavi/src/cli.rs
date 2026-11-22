@@ -51,21 +51,15 @@ pub enum Command {
     /// mDNS proxy list). Text only; configures nothing.
     SegmentPlan(SegmentPlanArgs),
 
-    /// Show the last saved scan (`--latest`). Other report generation is not yet implemented.
+    /// Print the last saved scan, or write it to a file with `--output`.
     Report(ReportArgs),
 
     /// UniFi-specific commands.
     #[cfg(feature = "unifi")]
     Unifi(UniFiArgs),
 
-    /// AWS Security Lake commands. Not yet implemented; every subcommand exits non-zero.
-    Aws(AwsArgs),
-
     /// List available scanner modules.
     Modules(ModulesArgs),
-
-    /// Interactive setup wizard. Not yet implemented.
-    Init,
 
     /// Validate configuration.
     Config(ConfigArgs),
@@ -73,9 +67,6 @@ pub enum Command {
     /// Passive `WiFi` monitoring — listen for 802.11 management frames.
     #[cfg(feature = "monitor")]
     Monitor(MonitorArgs),
-
-    /// Update vulnerability databases. Not yet implemented.
-    UpdateDb,
 
     /// Show version and system information.
     Version {
@@ -300,20 +291,16 @@ pub struct TuiArgs {
 
 #[derive(Args)]
 pub struct ReportArgs {
-    /// Report output format.
+    /// Format of the `--output` file. No effect without `--output`.
     #[arg(long, default_value = "html")]
     pub format: ReportFormatArg,
 
-    /// Output file path.
+    /// Write the scan to this file and print nothing.
     #[arg(short, long)]
     pub output: Option<PathBuf>,
 
-    /// Include attack path analysis.
-    #[arg(long)]
-    pub attack_paths: bool,
-
-    /// Load and print the most recent saved scan from history.
-    #[arg(long)]
+    /// Accepted for compatibility; the last saved scan is always the one used.
+    #[arg(long, hide = true)]
     pub latest: bool,
 }
 
@@ -355,60 +342,8 @@ pub enum UniFiCommand {
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
-    /// List adopted devices. Not yet implemented.
-    Devices,
     /// Check firmware across all devices. Not yet implemented; `unifi scan` reports firmware.
     FirmwareCheck,
-    /// Audit controller security. Not yet implemented.
-    AuditController,
-    /// Deploy to a `UniFi` device. Not yet implemented.
-    Deploy {
-        /// Device hostname or IP.
-        #[arg(long)]
-        host: String,
-        /// SSH user.
-        #[arg(long, default_value = "root")]
-        user: String,
-        /// Install with persistence.
-        #[arg(long)]
-        persistent: bool,
-    },
-    /// Launch `UniFi` TUI dashboard. Not yet implemented.
-    Tui {
-        /// Watch mode.
-        #[arg(long)]
-        watch: bool,
-    },
-    /// Generate `UniFi` security report. Not yet implemented.
-    Report {
-        /// Output file.
-        #[arg(short, long)]
-        output: Option<PathBuf>,
-        /// Report format.
-        #[arg(long, default_value = "html")]
-        format: ReportFormatArg,
-    },
-}
-
-#[derive(Args)]
-pub struct AwsArgs {
-    #[command(subcommand)]
-    pub command: AwsCommand,
-}
-
-#[derive(Subcommand)]
-pub enum AwsCommand {
-    /// Register custom Security Lake source.
-    RegisterSource,
-    /// Validate AWS connectivity.
-    Validate,
-    /// Generate required IAM policy.
-    GeneratePolicy,
-    /// Manually upload findings.
-    Upload {
-        /// Path to findings file.
-        path: PathBuf,
-    },
 }
 
 #[derive(Args)]
