@@ -1,6 +1,6 @@
 #![no_main]
 use libfuzzer_sys::fuzz_target;
-use rikitikitavi_scanners::{cast, kasa, spotify_zc, tuya};
+use rikitikitavi_scanners::{actuation, cast, kasa, spotify_zc, tuya};
 
 fuzz_target!(|data: &[u8]| {
     let text = String::from_utf8_lossy(data);
@@ -9,6 +9,7 @@ fuzz_target!(|data: &[u8]| {
     let _ = kasa::fuzz::decrypt(data);
     let _ = kasa::fuzz::json(&text);
     let _ = kasa::fuzz::sysinfo(&text);
+    let _ = actuation::fuzz::hue_gate(&text);
     tuya::fuzz::datagram(data);
     let _ = tuya::fuzz::json(data);
     let _ = tuya::fuzz::broadcast(&text);

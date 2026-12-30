@@ -78,12 +78,20 @@ fn build_request(command: &str) -> Option<Vec<u8>> {
         tracing::error!(command, "refusing to send a command outside the allowlist");
         return None;
     }
+    Some(frame(command))
+}
+
+/// Frame a command as `u32` big-endian length + ciphertext, with no
+/// allowlist: each scanner enforces its own command set at its boundary
+/// (see [`ALLOWED_COMMANDS`] and `actuation`'s control allowlist).
+pub(crate) fn frame(command: &str) -> Vec<u8> {
     let body = encrypt(command.as_bytes());
-    let len = u32::try_from(body.len()).ok()?;
+    // Command bodies are small JSON; the length cannot exceed u32 in practice.
+    let len = u32::try_from(body.len()).unwrap_or(u32::MAX);
     let mut out = Vec::with_capacity(body.len() + 4);
     out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(&body);
-    Some(out)
+    out
 }
 
 // ── JSON ────────────────────────────────────────────────────────────────────
@@ -99,24 +107,30 @@ fn parse_json(text: &str) -> Option<Json> {
 
 /// Fields of interest from `system.get_sysinfo`.
 #[derive(Debug, Clone, Default, PartialEq)]
-struct Sysinfo {
-    model: Option<String>,
-    sw_ver: Option<String>,
-    hw_ver: Option<String>,
-    device_id: Option<String>,
-    alias: Option<String>,
-    dev_name: Option<String>,
-    mac: Option<String>,
-    dev_type: Option<String>,
+pub(crate) struct Sysinfo {
+    pub model: Option<String>,
+    pub sw_ver: Option<String>,
+    pub hw_ver: Option<String>,
+    pub device_id: Option<String>,
+    pub alias: Option<String>,
+    pub dev_name: Option<String>,
+    pub mac: Option<String>,
+    pub dev_type: Option<String>,
     /// Device switches mains power (plug or wall switch).
-    switches_mains: bool,
+    pub switches_mains: bool,
+    /// Current relay state (0/1) for devices that report one.
+    pub relay_state: Option<u8>,
+    /// Per-outlet states (0/1) for multi-outlet devices (EP40 family), which
+    /// report `children` instead of a top-level `relay_state`.
+    pub child_states: Vec<u8>,
     /// Configured latitude/longitude, when set to something other than 0,0.
-    location: Option<(f64, f64)>,
+    pub location: Option<(f64, f64)>,
 }
 
 impl Sysinfo {
     /// Best available label for the device.
-    fn label(&self) -> String {
+    #[must_use]
+    pub(crate) fn label(&self) -> String {
         self.model
             .clone()
             .or_else(|| self.dev_name.clone())
@@ -151,7 +165,7 @@ fn read_location(info: &Json) -> Option<(f64, f64)> {
 
 /// Interpret a decoded response. Returns `None` unless it is a well-formed
 /// `system.get_sysinfo` reply with a zero (or absent) `err_code`.
-fn parse_sysinfo(text: &str) -> Option<Sysinfo> {
+pub(crate) fn parse_sysinfo(text: &str) -> Option<Sysinfo> {
     let info = parse_json(text)?.get("system")?.get("get_sysinfo")?.clone();
     if info.as_object().is_none_or(serde_json::Map::is_empty) {
         return None;
@@ -162,6 +176,21 @@ fn parse_sysinfo(text: &str) -> Option<Sysinfo> {
 
     // Bulbs use `mic_type`/`mic_mac` where plugs use `type`/`mac`.
     let dev_type = string_field(&info, "type").or_else(|| string_field(&info, "mic_type"));
+    let relay_state = info
+        .get("relay_state")
+        .and_then(Json::as_u64)
+        .and_then(|v| u8::try_from(v).ok());
+    let child_states = info
+        .get("children")
+        .and_then(Json::as_array)
+        .map(|children| {
+            children
+                .iter()
+                .filter_map(|child| child.get("state").and_then(Json::as_u64))
+                .filter_map(|v| u8::try_from(v).ok())
+                .collect()
+        })
+        .unwrap_or_default();
     let switches_mains = info.get("relay_state").is_some()
         || dev_type
             .as_deref()
@@ -177,6 +206,8 @@ fn parse_sysinfo(text: &str) -> Option<Sysinfo> {
         mac: string_field(&info, "mac").or_else(|| string_field(&info, "mic_mac")),
         dev_type,
         switches_mains,
+        relay_state,
+        child_states,
         location: read_location(&info),
     })
 }
@@ -417,18 +448,28 @@ fn classify_firmware(
 // ── Probe ───────────────────────────────────────────────────────────────────
 
 /// Send one `get_sysinfo` and return the decrypted response body.
+async fn probe_sysinfo(ip: IpAddr, port: u16) -> Option<String> {
+    let request = build_request(GET_SYSINFO)?;
+    send_command(ip, port, &request).await
+}
+
+/// Read and parse `system.get_sysinfo` in one step.
+pub(crate) async fn read_sysinfo(ip: IpAddr, port: u16) -> Option<Sysinfo> {
+    parse_sysinfo(&probe_sysinfo(ip, port).await?)
+}
+
+/// Send one already-framed command and return the decrypted response body.
 ///
 /// The length header is honoured: a single fixed-size read truncates on devices
 /// with many schedule rules.
-async fn probe_sysinfo(ip: IpAddr, port: u16) -> Option<String> {
-    let request = build_request(GET_SYSINFO)?;
+pub(crate) async fn send_command(ip: IpAddr, port: u16, request: &[u8]) -> Option<String> {
     let addr = SocketAddr::new(ip, port);
     let mut stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
         .await
         .ok()?
         .ok()?;
 
-    tokio::time::timeout(IO_TIMEOUT, stream.write_all(&request))
+    tokio::time::timeout(IO_TIMEOUT, stream.write_all(request))
         .await
         .ok()?
         .ok()?;
@@ -1010,6 +1051,21 @@ mod tests {
     fn relay_state_zero_still_means_switched_mains() {
         let info = parse_sysinfo(r#"{"system":{"get_sysinfo":{"relay_state":0,"model":"HS200"}}}"#)
             .unwrap();
+        assert!(info.switches_mains);
+    }
+
+    #[test]
+    fn multi_outlet_devices_report_child_states() {
+        // The live EP40(US) shape: per-outlet state under `children`, no
+        // top-level `relay_state`, mains switching via `mic_type`.
+        let info = parse_sysinfo(
+            r#"{"system":{"get_sysinfo":{"model":"EP40(US)","mic_type":"IOT.SMARTPLUGSWITCH",
+               "children":[{"id":"8006A0ED00","state":1,"alias":"backyard 1"},
+                           {"id":"8006A0ED01","state":0,"alias":"backyard 2"}]}}}"#,
+        )
+        .unwrap();
+        assert_eq!(info.relay_state, None);
+        assert_eq!(info.child_states, vec![1, 0]);
         assert!(info.switches_mains);
     }
 

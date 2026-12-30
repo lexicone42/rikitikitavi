@@ -4,11 +4,12 @@ use std::net::IpAddr;
 use rikitikitavi_models::attack_path::{AttackDifficulty, AttackPath, AttackStep};
 use rikitikitavi_models::finding::Finding;
 
-use rikitikitavi_core::Severity;
+use rikitikitavi_core::{Confidence, Severity};
 use uuid::Uuid;
 
-/// Builds attack paths from four fixed finding patterns.
-/// Paths 1, 3 and 4 chain findings on the same device IP; path 2 matches network-wide.
+/// Builds attack paths from five fixed finding patterns.
+/// Paths 1, 3 and 4 chain findings on the same device IP; path 2 matches
+/// network-wide; path 5 chains one device at a time on verified open control.
 pub fn generate_attack_paths(findings: &[Finding]) -> Vec<AttackPath> {
     tracing::info!(findings_count = findings.len(), "generating attack paths");
     let mut paths = Vec::new();
@@ -33,6 +34,8 @@ pub fn generate_attack_paths(findings: &[Finding]) -> Vec<AttackPath> {
     for (ip, ip_findings) in &by_ip {
         paths.extend(high_value_target_path(*ip, ip_findings));
     }
+
+    paths.extend(open_control_paths(findings));
 
     paths
 }
@@ -232,6 +235,73 @@ fn high_value_target_path(ip: IpAddr, host: &[&Finding]) -> Option<AttackPath> {
     })
 }
 
+/// Path 5: verified open control — a device the scan actuated without
+/// credentials. One path per device. The `actuation` scanner's GATED
+/// verdicts (Info) do not fire it; neither do unconfirmed attempts.
+fn open_control_paths(findings: &[Finding]) -> Vec<AttackPath> {
+    let mut paths = Vec::new();
+    for act in findings {
+        if act.scanner != "actuation"
+            || act.confidence != Confidence::Confirmed
+            || act.severity < Severity::Medium
+        {
+            continue;
+        }
+        let Some(ip) = act.affected_ip else {
+            continue;
+        };
+
+        // Cite the host's open-control-plane finding when one exists: the
+        // kasa/credentials verdicts the actuation probe demonstrated.
+        let open_ctrl = findings.iter().find(|f| {
+            f.affected_ip == Some(ip)
+                && f.id != act.id
+                && ((f.scanner == "kasa"
+                    && f.title.contains("accepts unauthenticated local control"))
+                    || (f.scanner == "credentials"
+                        && f.title.contains("control port open without authentication")))
+        });
+
+        let mut steps = Vec::new();
+        let mut finding_ids = Vec::new();
+        if let Some(open) = open_ctrl {
+            steps.push(AttackStep {
+                order: 1,
+                title: open.title.clone(),
+                description: "The control port answers any LAN host without credentials."
+                    .to_owned(),
+                technique: None,
+                difficulty: AttackDifficulty::Trivial,
+                finding_id: Some(open.id),
+            });
+            finding_ids.push(open.id);
+        }
+        steps.push(AttackStep {
+            order: u32::try_from(steps.len() + 1).unwrap_or(0),
+            title: "Device actuates without credentials".to_owned(),
+            description: act.description.clone(),
+            technique: None,
+            difficulty: AttackDifficulty::Easy,
+            finding_id: Some(act.id),
+        });
+        finding_ids.push(act.id);
+
+        paths.push(AttackPath {
+            id: Uuid::new_v4(),
+            name: format!("Open LAN control: {ip}"),
+            description: format!(
+                "Any host on the LAN actuates the device at {ip} through its \
+                 unauthenticated control port; the scan verified the state \
+                 change and restored the prior state."
+            ),
+            severity: act.severity,
+            steps,
+            finding_ids,
+        });
+    }
+    paths
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -356,6 +426,78 @@ mod tests {
         assert!(by_name(&paths, &format!("High-value target: {HOST_A}")).is_empty());
         assert_eq!(
             by_name(&paths, &format!("High-value target: {HOST_B}")).len(),
+            1
+        );
+    }
+
+    fn actuation(ip: IpAddr, severity: Severity, confidence: Confidence) -> Finding {
+        Finding::new(
+            "actuation",
+            &format!("TP-Link Kasa device actuates without authentication on {ip}:9999"),
+            "desc",
+            severity,
+        )
+        .with_ip(ip)
+        .with_port(9999)
+        .with_confidence(confidence)
+    }
+
+    fn kasa_open_control(ip: IpAddr) -> Finding {
+        Finding::new(
+            "kasa",
+            &format!("TP-Link Kasa device accepts unauthenticated local control on {ip}:9999"),
+            "desc",
+            Severity::High,
+        )
+        .with_ip(ip)
+        .with_port(9999)
+    }
+
+    #[test]
+    fn open_control_path_chains_verified_actuation() {
+        let act = actuation(HOST_A, Severity::High, Confidence::Confirmed);
+        let open = kasa_open_control(HOST_A);
+        let findings = vec![act.clone(), open.clone()];
+        let paths = generate_attack_paths(&findings);
+        let matched = by_name(&paths, &format!("Open LAN control: {HOST_A}"));
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].finding_ids, vec![open.id, act.id]);
+        assert_eq!(matched[0].steps.len(), 2);
+    }
+
+    #[test]
+    fn open_control_path_skips_gated_and_unconfirmed() {
+        // The Hue gate verdict is Info: control is gated, not open.
+        let gated = actuation(HOST_A, Severity::Info, Confidence::Confirmed);
+        // An attempt that did not demonstrate a state change is not Confirmed.
+        let probable = actuation(HOST_A, Severity::High, Confidence::Probable);
+        let paths = generate_attack_paths(&[gated, probable]);
+        assert!(by_name(&paths, &format!("Open LAN control: {HOST_A}")).is_empty());
+    }
+
+    #[test]
+    fn open_control_path_without_open_control_finding_has_one_step() {
+        let act = actuation(HOST_A, Severity::Medium, Confidence::Confirmed);
+        let paths = generate_attack_paths(std::slice::from_ref(&act));
+        let matched = by_name(&paths, &format!("Open LAN control: {HOST_A}"));
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].steps.len(), 1);
+        assert_eq!(matched[0].finding_ids, vec![act.id]);
+    }
+
+    #[test]
+    fn open_control_path_is_one_per_device() {
+        let findings = vec![
+            actuation(HOST_A, Severity::High, Confidence::Confirmed),
+            actuation(HOST_B, Severity::Medium, Confidence::Confirmed),
+        ];
+        let paths = generate_attack_paths(&findings);
+        assert_eq!(
+            by_name(&paths, &format!("Open LAN control: {HOST_A}")).len(),
+            1
+        );
+        assert_eq!(
+            by_name(&paths, &format!("Open LAN control: {HOST_B}")).len(),
             1
         );
     }

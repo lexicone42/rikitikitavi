@@ -8,6 +8,7 @@ macro_rules! refs {
 pub mod remediation;
 pub mod traits;
 
+pub mod actuation;
 pub mod arp;
 pub mod cast;
 pub mod credentials;

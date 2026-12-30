@@ -1,0 +1,671 @@
+//! Verified LAN actuation: does the control plane actually change device state?
+//!
+//! The `kasa` and `credentials` scanners establish that a control port is open
+//! without authentication. This scanner demonstrates control with a
+//! read → act → re-read → restore → re-read cycle, and classifies each control
+//! endpoint along a spectrum:
+//!
+//! - **OPEN** — the device accepted an anonymous control command and its state
+//!   changed (Kasa TCP 9999, Denon/Marantz telnet 23).
+//! - **GATED** — the control endpoint answers anonymous clients with an
+//!   authorization error; control requires a provisioned credential (Hue
+//!   bridge light state requires an app-created user).
+//!
+//! Cloud-only controls (MyQ-class) have no LAN surface and are out of scope.
+//!
+//! Every probe is bounded: connect, IO and per-read timeouts, capped response
+//! buffers, and a hard command allowlist per protocol. Mutating commands are
+//! always restored to the state read before the probe.
+
+use async_trait::async_trait;
+use rikitikitavi_core::{Confidence, Perspective, ScanError, Severity};
+use rikitikitavi_models::{Device, Finding, Remediation, ScanContext, config::ScanIntensity};
+use std::net::{IpAddr, SocketAddr};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+use crate::{Scanner, kasa};
+
+/// Verified-actuation scanner.
+pub struct ActuationScanner;
+
+/// Kasa local control port.
+const KASA_PORT: u16 = 9999;
+/// Denon/Marantz receiver control port (telnet).
+const AVR_PORT: u16 = 23;
+/// Hue bridge API ports.
+const HUE_API_PORTS: &[u16] = &[80, 443];
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
+/// The AVR answers within a few hundred milliseconds; silence this long ends
+/// a response.
+const LINE_QUIET: Duration = Duration::from_millis(400);
+/// Cap on one AVR read: a status dump can follow a set command.
+const MAX_LINE_BYTES: usize = 8 * 1024;
+/// Cap on a Hue response body.
+const MAX_HUE_BYTES: usize = 64 * 1024;
+/// Settle time before re-reading AVR power state after a set command.
+const AVR_SETTLE: Duration = Duration::from_millis(800);
+/// API user for the Hue gate probe. The bridge never creates it; an unknown
+/// user is what makes the probe answer "unauthorized user".
+const HUE_PROBE_USER: &str = "rikitikitavi";
+
+const KASA_PROTOCOL_REF: &str = "https://github.com/softScheck/tplink-smartplug";
+const AVR_PROTOCOL_REF: &str =
+    "https://assets.denon.com/documentmaster/uk/avr1713_avr1613_protocol_v860.pdf";
+const AVR_HA_REF: &str = "https://www.home-assistant.io/integrations/denonavr/";
+const HUE_BRIDGE_REF: &str = "https://www.philips-hue.com/en-us/support/release-notes/bridge";
+
+// ── Kasa relay control ──────────────────────────────────────────────────────
+
+/// What a Kasa actuation probe toggles. Single-outlet plugs report a
+/// top-level `relay_state`; multi-outlet devices (EP40 family) report
+/// per-outlet states under `children` and select the outlet with `index`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KasaTarget {
+    Relay,
+    Outlet(usize),
+}
+
+/// Toggleable targets of a device, in probe order. Empty when the device
+/// reports no 0/1 state at all (bulbs, strips without per-child state).
+fn kasa_targets(info: &kasa::Sysinfo) -> Vec<KasaTarget> {
+    if let Some(relay) = info.relay_state {
+        if relay <= 1 {
+            return vec![KasaTarget::Relay];
+        }
+        return Vec::new();
+    }
+    info.child_states
+        .iter()
+        .enumerate()
+        .filter(|(_, state)| **state <= 1)
+        .map(|(index, _)| KasaTarget::Outlet(index))
+        .collect()
+}
+
+/// The state a target currently reports.
+fn kasa_observe(info: &kasa::Sysinfo, target: KasaTarget) -> Option<u8> {
+    match target {
+        KasaTarget::Relay => info.relay_state,
+        KasaTarget::Outlet(index) => info.child_states.get(index).copied(),
+    }
+}
+
+/// Kasa relay-set payload variants for one target, tried in order until the
+/// observed state changes. Firmware dialects differ: an HS103(US) on sw
+/// 1.0.4 accepts `{"state":N}` and rejects `{"relay_state":N}`; older units
+/// take the reverse. An EP40(US) on sw 1.0.4 accepts `{"state":N,"index":I}`
+/// and rejects both `{"relay_state":N,"index":I}` and `set_child_relay_state`.
+/// The state re-read, not the ack, is the verdict.
+fn kasa_set_relay_variants(target: KasaTarget, state: u8) -> Vec<String> {
+    match target {
+        KasaTarget::Relay => vec![
+            serde_json::json!({"system": {"set_relay_state": {"state": state}}}).to_string(),
+            serde_json::json!({"system": {"set_relay_state": {"relay_state": state}}}).to_string(),
+            serde_json::json!({"system": {"set_relays_state": {"relay_state": state}}}).to_string(),
+        ],
+        KasaTarget::Outlet(index) => vec![
+            serde_json::json!({"system": {"set_relay_state": {"state": state, "index": index}}})
+                .to_string(),
+            serde_json::json!({"system": {"set_relay_state": {"relay_state": state, "index": index}}})
+                .to_string(),
+        ],
+    }
+}
+
+/// Read → act → re-read → restore → re-read on a Kasa plug.
+///
+/// Returns `None` when the device reports no toggleable state or no payload
+/// variant changes it; the `kasa` scanner's open-control finding stands on
+/// its own in that case.
+async fn kasa_actuation(ip: IpAddr, port: u16) -> Option<Finding> {
+    let before = kasa::read_sysinfo(ip, port).await?;
+    let targets = kasa_targets(&before);
+    if targets.is_empty() {
+        tracing::debug!(%ip, "Kasa device reports no toggleable 0/1 state");
+        return None;
+    }
+
+    let mut working: Option<(KasaTarget, usize, u8)> = None;
+    'candidates: for &target in &targets {
+        let Some(initial) = kasa_observe(&before, target) else {
+            continue;
+        };
+        let flipped = 1 - initial;
+        let variants = kasa_set_relay_variants(target, flipped);
+        for (index, variant) in variants.iter().enumerate() {
+            // The ack body is not trusted; only the state re-read decides.
+            let _ = kasa::send_command(ip, port, &kasa::frame(variant)).await;
+            let changed = kasa::read_sysinfo(ip, port)
+                .await
+                .is_some_and(|info| kasa_observe(&info, target) == Some(flipped));
+            if changed {
+                working = Some((target, index, initial));
+                break 'candidates;
+            }
+        }
+    }
+    let Some((target, index, initial)) = working else {
+        tracing::debug!(%ip, "no Kasa relay-set variant changed the device state");
+        return None;
+    };
+    let flipped = 1 - initial;
+
+    let restore = kasa_set_relay_variants(target, initial);
+    let _ = kasa::send_command(ip, port, &kasa::frame(&restore[index])).await;
+    let restored = kasa::read_sysinfo(ip, port)
+        .await
+        .and_then(|info| kasa_observe(&info, target));
+
+    let label = before.label();
+    let restored_text = restored.map_or_else(|| "unobserved".to_owned(), |v| v.to_string());
+    let state_name = match target {
+        KasaTarget::Relay => "relay_state".to_owned(),
+        KasaTarget::Outlet(outlet) => format!("outlet {outlet} state"),
+    };
+    let severity = if before.switches_mains {
+        Severity::High
+    } else {
+        Severity::Medium
+    };
+
+    Some(
+        Finding::new(
+            "actuation",
+            &format!("TP-Link Kasa device actuates without authentication on {ip}:{port}"),
+            &format!(
+                "The {label} at {ip}:{port} accepted an anonymous relay command over its \
+                 LAN control port and changed state: the scan read the current state, sent \
+                 the set command with no credentials, observed the new state, and restored \
+                 the original ({restored_text}). The Kasa LAN protocol carries no \
+                 authentication, so any host on this L2 segment can operate the device."
+            ),
+            severity,
+        )
+        .with_confidence(Confidence::Confirmed)
+        .with_ip(ip)
+        .with_port(port)
+        .with_service("kasa")
+        .with_cwe("CWE-306")
+        .with_remediation(open_control_remediation(before.switches_mains))
+        .with_evidence(format!(
+            "{state_name} {initial}->{flipped} restored to {restored_text}; payload {}",
+            kasa_set_relay_variants(target, flipped)[index]
+        ))
+        .with_references(refs![KASA_PROTOCOL_REF]),
+    )
+}
+
+// ── Denon/Marantz receiver control ──────────────────────────────────────────
+
+/// Receiver power state, as reported by the `PW?` query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DenonPower {
+    On,
+    Standby,
+}
+
+/// Parse an AVR power line. Accepts the classic `PW00`/`PW01` form and the
+/// `PWSTANDBY`/`PWON` form an AVR-X1800H uses. A set command can be followed
+/// by a status dump, so every `\r`/`\n`-separated token is scanned and the
+/// first power token wins.
+fn parse_denon_power(text: &str) -> Option<DenonPower> {
+    for token in text.split(['\r', '\n']) {
+        match token.trim() {
+            "PWSTANDBY" | "PW00" => return Some(DenonPower::Standby),
+            "PWON" | "PW01" => return Some(DenonPower::On),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Parse an AVR volume line: `MV` followed by digits in tenths of a dB
+/// (`MV425` = 42.5). `MVMAX` carries no value and does not match.
+fn parse_denon_volume(text: &str) -> Option<u16> {
+    for token in text.split(['\r', '\n']) {
+        if let Some(value) = token
+            .trim()
+            .strip_prefix("MV")
+            .and_then(|digits| digits.parse::<u16>().ok())
+        {
+            return Some(value);
+        }
+    }
+    None
+}
+
+/// Send one AVR command, terminated with a bare CR, and read the response
+/// until the line goes quiet or the buffer cap is reached.
+///
+/// The X1800H silently ignores `PW=`-form commands carrying a CRLF
+/// terminator; bare keywords (`PWON`, `PWSTANDBY`, `MV425`) work with any
+/// terminator, so CR is the safe common denominator.
+async fn denon_cmd(stream: &mut TcpStream, command: &str) -> Option<String> {
+    tokio::time::timeout(
+        IO_TIMEOUT,
+        stream.write_all(format!("{command}\r").as_bytes()),
+    )
+    .await
+    .ok()?
+    .ok()?;
+
+    let mut buffer: Vec<u8> = Vec::new();
+    loop {
+        match tokio::time::timeout(LINE_QUIET, stream.read_buf(&mut buffer)).await {
+            Ok(Ok(read)) if read > 0 => {
+                if buffer.len() >= MAX_LINE_BYTES {
+                    break;
+                }
+            }
+            // EOF, read error, or quiet: the response is complete.
+            _ => break,
+        }
+    }
+    Some(String::from_utf8_lossy(&buffer).into_owned())
+}
+
+/// Read → act → re-read → restore → re-read over the receiver's telnet
+/// control protocol. One connection carries the whole exchange: the receiver
+/// accepts a single control connection.
+async fn denon_actuation(ip: IpAddr, port: u16) -> Option<Finding> {
+    let addr = SocketAddr::new(ip, port);
+    let mut stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
+        .await
+        .ok()?
+        .ok()?;
+
+    let power_resp = denon_cmd(&mut stream, "PW?").await?;
+    let initial = parse_denon_power(&power_resp)?;
+    let volume = denon_cmd(&mut stream, "MV?")
+        .await
+        .and_then(|resp| parse_denon_volume(&resp));
+
+    let target = match initial {
+        DenonPower::On => DenonPower::Standby,
+        DenonPower::Standby => DenonPower::On,
+    };
+    let target_cmd = match target {
+        DenonPower::On => "PWON",
+        DenonPower::Standby => "PWSTANDBY",
+    };
+
+    let _ = denon_cmd(&mut stream, target_cmd).await;
+    tokio::time::sleep(AVR_SETTLE).await;
+    let after = denon_cmd(&mut stream, "PW?")
+        .await
+        .as_deref()
+        .and_then(parse_denon_power);
+    if after != Some(target) {
+        tracing::debug!(%ip, "AVR power command did not take effect");
+        return None;
+    }
+
+    let restore_cmd = match initial {
+        DenonPower::On => "PWON",
+        DenonPower::Standby => "PWSTANDBY",
+    };
+    let _ = denon_cmd(&mut stream, restore_cmd).await;
+    tokio::time::sleep(AVR_SETTLE).await;
+    let restored = denon_cmd(&mut stream, "PW?")
+        .await
+        .as_deref()
+        .and_then(parse_denon_power);
+
+    let restored_text = match restored {
+        Some(state) if state == initial => "restored".to_owned(),
+        Some(_) => "restore not confirmed".to_owned(),
+        None => "restore unobserved".to_owned(),
+    };
+    let volume_text = volume.map_or_else(|| "unreadable".to_owned(), |v| format!("MV{v}"));
+
+    Some(
+        Finding::new(
+            "actuation",
+            &format!("Denon/Marantz receiver actuates without authentication on {ip}:{port}"),
+            &format!(
+                "The Denon/Marantz receiver at {ip}:{port} accepted an anonymous power \
+                 command over its telnet control protocol: the scan read the power state, \
+                 sent the set command with no credentials, observed the new state, and \
+                 restored the original ({restored_text}). Volume at scan time: \
+                 {volume_text}. Any host on the LAN can operate the receiver; the control \
+                 protocol has no authentication."
+            ),
+            Severity::Medium,
+        )
+        .with_confidence(Confidence::Confirmed)
+        .with_ip(ip)
+        .with_port(port)
+        .with_service("Telnet")
+        .with_cwe("CWE-306")
+        .with_remediation(open_control_remediation(false))
+        .with_evidence(format!(
+            "power {initial:?}->{target:?} ({restored_text}); volume {volume_text}"
+        ))
+        .with_references(refs![AVR_PROTOCOL_REF, AVR_HA_REF]),
+    )
+}
+
+// ── Hue bridge control gate ─────────────────────────────────────────────────
+
+/// Hue light-control gate: the bridge answers an unauthenticated
+/// `/api/<user>/lights` request with HTTP 200 and an error body naming the
+/// missing app-created user, so control is gated rather than open.
+fn parse_hue_control_gate(text: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    let first = value.as_array()?.first()?;
+    first
+        .get("error")?
+        .get("description")?
+        .as_str()
+        .map(str::to_owned)
+}
+
+/// Philips/Signify vendor or a Hue-ish hostname. The bridge identifies
+/// itself through its API response, so a miss here only skips the probe.
+fn is_hue_bridge(device: &Device) -> bool {
+    let vendor = device.vendor.as_deref().unwrap_or("").to_lowercase();
+    let hostname = device.hostname.as_deref().unwrap_or("").to_lowercase();
+    vendor.contains("philips") || vendor.contains("signify") || hostname.contains("hue")
+}
+
+async fn hue_gate(client: &reqwest::Client, ip: IpAddr, port: u16) -> Option<Finding> {
+    let scheme = if port == 443 { "https" } else { "http" };
+    let url = format!("{scheme}://{ip}:{port}/api/{HUE_PROBE_USER}/lights");
+    let resp = client.get(&url).send().await.ok()?;
+    let body = crate::http_util::read_body_capped(resp, MAX_HUE_BYTES).await;
+    let gate = parse_hue_control_gate(&body)?;
+
+    Some(
+        Finding::new(
+            "actuation",
+            &format!("Hue bridge light control gated by app-created user on {ip}:{port}"),
+            &format!(
+                "The Hue bridge at {ip}:{port} serves /api/config to any LAN client, but \
+                 light state control requires a user created by the companion app: an \
+                 unauthenticated request to /api/{HUE_PROBE_USER}/lights was answered \
+                 with \"{gate}\". A LAN attacker can read the bridge configuration but \
+                 cannot actuate lights without first provisioning a user — control is \
+                 gated, unlike the open Kasa and AVR control planes."
+            ),
+            Severity::Info,
+        )
+        .with_confidence(Confidence::Confirmed)
+        .with_ip(ip)
+        .with_port(port)
+        .with_service("http")
+        .with_evidence(format!("GET /api/{HUE_PROBE_USER}/lights -> {gate}"))
+        .with_references(refs![HUE_BRIDGE_REF]),
+    )
+}
+
+// ── Remediation ─────────────────────────────────────────────────────────────
+
+/// Segmentation advice for a control port that any LAN host can operate.
+fn open_control_remediation(switches_mains: bool) -> Remediation {
+    let what = if switches_mains {
+        "mains power"
+    } else {
+        "device state"
+    };
+    Remediation {
+        description: format!(
+            "The control port accepts commands from any host on the LAN: anyone here can \
+             change the {what} of this device. Segment the device, or filter the control \
+             port, if it should not be controllable by every client."
+        ),
+        steps: vec![
+            "List the LAN clients that legitimately need to control the device.".to_owned(),
+            "Filter the control port to those clients with a host firewall, or move the \
+             device to an IoT VLAN with a gateway rule; note that same-subnet clients \
+             bypass gateway rules entirely."
+                .to_owned(),
+            "Re-scan and confirm the actuation finding is gone or downgraded.".to_owned(),
+        ],
+        effort: Some("15 minutes".to_owned()),
+    }
+}
+
+// ── Scanner ─────────────────────────────────────────────────────────────────
+
+#[async_trait]
+impl Scanner for ActuationScanner {
+    fn id(&self) -> &'static str {
+        "actuation"
+    }
+
+    fn name(&self) -> &'static str {
+        "Verified LAN Actuation"
+    }
+
+    fn supported_perspectives(&self) -> &[Perspective] {
+        &[
+            Perspective::Unauthenticated,
+            Perspective::Authenticated,
+            Perspective::Privileged,
+        ]
+    }
+
+    async fn scan(&self, ctx: &ScanContext) -> Result<Vec<Finding>, ScanError> {
+        tracing::info!("running verified-actuation scan");
+        let mut findings = Vec::new();
+
+        if !ctx.config.intensity.at_least(ScanIntensity::Active) {
+            tracing::info!("skipping actuation scan in quick scan mode");
+            return Ok(findings);
+        }
+
+        let exclusions = ctx
+            .config
+            .exclusions()
+            .map_err(|e| ScanError::ScannerFailed {
+                scanner: "actuation".to_owned(),
+                message: e.to_string(),
+            })?;
+
+        // The Hue gate probe needs a client; a build failure skips only Hue.
+        let hue_client = unauthenticated_hue_client();
+        if hue_client.is_none() {
+            tracing::warn!("could not build the Hue probe client; skipping Hue gate");
+        }
+
+        for device in &ctx.discovered_devices {
+            if exclusions.excludes_device(device) {
+                continue;
+            }
+            let ports: Vec<u16> = device.open_ports.iter().map(|p| p.port).collect();
+
+            if ports.contains(&KASA_PORT)
+                && let Some(finding) = kasa_actuation(device.ip, KASA_PORT).await
+            {
+                findings.push(finding);
+            }
+
+            if ports.contains(&AVR_PORT)
+                && crate::credentials::is_denon_marantz_avr(device)
+                && let Some(finding) = denon_actuation(device.ip, AVR_PORT).await
+            {
+                findings.push(finding);
+            }
+
+            if let Some(client) = &hue_client
+                && is_hue_bridge(device)
+                && ports.iter().any(|p| HUE_API_PORTS.contains(p))
+            {
+                for port in HUE_API_PORTS {
+                    if !ports.contains(port) {
+                        continue;
+                    }
+                    if let Some(finding) = hue_gate(client, device.ip, *port).await {
+                        findings.push(finding);
+                        break;
+                    }
+                }
+            }
+        }
+
+        tracing::info!(findings_count = findings.len(), "actuation scan complete");
+        Ok(findings)
+    }
+
+    fn estimated_duration_secs(&self) -> u64 {
+        60
+    }
+
+    fn relevant_ports(&self) -> &[u16] {
+        &[KASA_PORT, AVR_PORT, 80, 443]
+    }
+}
+
+fn unauthenticated_hue_client() -> Option<reqwest::Client> {
+    crate::http_util::unauthenticated_probe_client(IO_TIMEOUT, reqwest::redirect::Policy::none())
+        .ok()
+}
+
+/// Parser entry points for the fuzz harness.
+#[cfg(feature = "fuzzing")]
+pub mod fuzz {
+    #[must_use]
+    pub fn denon_power(text: &str) -> bool {
+        super::parse_denon_power(text).is_some()
+    }
+    #[must_use]
+    pub fn denon_volume(text: &str) -> bool {
+        super::parse_denon_volume(text).is_some()
+    }
+    #[must_use]
+    pub fn hue_gate(text: &str) -> bool {
+        super::parse_hue_control_gate(text).is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn denon_power_parses_both_dialects() {
+        assert_eq!(parse_denon_power("PWSTANDBY"), Some(DenonPower::Standby));
+        assert_eq!(parse_denon_power("PWON"), Some(DenonPower::On));
+        assert_eq!(parse_denon_power("PW00"), Some(DenonPower::Standby));
+        assert_eq!(parse_denon_power("PW01"), Some(DenonPower::On));
+    }
+
+    #[test]
+    fn denon_power_finds_the_first_token_in_a_dump() {
+        // A set command can be followed by a status dump.
+        assert_eq!(
+            parse_denon_power("PWON\rZ2ON\rZ2SLPOFF\rSLPOFF\rMVMAX 98"),
+            Some(DenonPower::On)
+        );
+        assert_eq!(
+            parse_denon_power("\nPWSTANDBY\r\n"),
+            Some(DenonPower::Standby)
+        );
+        assert_eq!(parse_denon_power("no power here"), None);
+        assert_eq!(parse_denon_power(""), None);
+    }
+
+    #[test]
+    fn denon_volume_parses_tenths_and_ignores_mvmax() {
+        assert_eq!(parse_denon_volume("MV425"), Some(425));
+        assert_eq!(parse_denon_volume("MV425\rMVMAX 965"), Some(425));
+        assert_eq!(parse_denon_volume("MVMAX 965"), None);
+        assert_eq!(parse_denon_volume("MV"), None);
+        assert_eq!(parse_denon_volume("MVabc"), None);
+    }
+
+    #[test]
+    fn hue_gate_parses_the_unauthorized_error_body() {
+        // The live BSB002 answer, HTTP 200 with an error body.
+        let body =
+            r#"[{"error":{"type":1,"address":"/lights","description":"unauthorized user"}}]"#;
+        assert_eq!(
+            parse_hue_control_gate(body),
+            Some("unauthorized user".to_owned())
+        );
+        // A bridge that answered with lights would not be gated.
+        assert_eq!(parse_hue_control_gate(r#"[{"state":{"on":false}}]"#), None);
+        assert_eq!(parse_hue_control_gate("not json"), None);
+        assert_eq!(parse_hue_control_gate("{}"), None);
+    }
+
+    #[test]
+    fn kasa_set_variants_are_distinct_and_well_formed() {
+        let variants = kasa_set_relay_variants(KasaTarget::Relay, 1);
+        assert_eq!(variants.len(), 3);
+        for variant in &variants {
+            let parsed: serde_json::Value = serde_json::from_str(variant).unwrap();
+            assert!(parsed.get("system").is_some(), "{variant}");
+        }
+        assert!(variants[0].contains(r#""state":1"#));
+        assert!(variants[1].contains(r#""relay_state":1"#));
+        assert!(variants[2].contains("set_relays_state"));
+
+        let outlet = kasa_set_relay_variants(KasaTarget::Outlet(1), 0);
+        assert_eq!(outlet.len(), 2);
+        assert!(outlet[0].contains(r#""state":0"#));
+        assert!(outlet[0].contains(r#""index":1"#));
+        assert!(outlet[1].contains(r#""relay_state":0"#));
+        assert!(outlet[1].contains(r#""index":1"#));
+    }
+
+    #[test]
+    fn kasa_targets_prefer_relay_state_then_outlets() {
+        // The live HS103(US) shape: one top-level relay.
+        let plug = kasa::parse_sysinfo(
+            r#"{"system":{"get_sysinfo":{"relay_state":1,"model":"HS103(US)"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(kasa_targets(&plug), vec![KasaTarget::Relay]);
+
+        // The live EP40(US) shape: per-outlet states, no top-level relay.
+        let ep40 = kasa::parse_sysinfo(
+            r#"{"system":{"get_sysinfo":{"mic_type":"IOT.SMARTPLUGSWITCH","model":"EP40(US)",
+               "children":[{"state":1},{"state":0}]}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            kasa_targets(&ep40),
+            vec![KasaTarget::Outlet(0), KasaTarget::Outlet(1)]
+        );
+        assert_eq!(kasa_observe(&ep40, KasaTarget::Outlet(0)), Some(1));
+        assert_eq!(kasa_observe(&ep40, KasaTarget::Outlet(1)), Some(0));
+
+        // A device with neither reports nothing to toggle.
+        let bulb = kasa::parse_sysinfo(r#"{"system":{"get_sysinfo":{"model":"KL130"}}}"#).unwrap();
+        assert!(kasa_targets(&bulb).is_empty());
+    }
+
+    #[test]
+    fn hue_bridge_detection() {
+        let mut device = Device::new("192.168.1.169".parse().unwrap());
+        device.vendor = Some("Philips".to_owned());
+        assert!(is_hue_bridge(&device));
+        device.vendor = Some("TP-Link".to_owned());
+        device.hostname = Some("hue-bridge".to_owned());
+        assert!(is_hue_bridge(&device));
+        device.hostname = Some("plant-1".to_owned());
+        assert!(!is_hue_bridge(&device));
+    }
+
+    #[test]
+    fn kasa_sysinfo_exposes_relay_state() {
+        // The field the actuation probe reads; mirrors the live HS103 answer.
+        let text = r#"{"system":{"get_sysinfo":{"relay_state":0,"type":"SMARTPLUG","model":"HS103(US)"}}}"#;
+        let info = kasa::parse_sysinfo(text).expect("sysinfo");
+        assert_eq!(info.relay_state, Some(0));
+        assert!(info.switches_mains);
+    }
+
+    #[test]
+    fn open_control_remediation_names_the_capability() {
+        let plug = open_control_remediation(true);
+        assert!(plug.description.contains("mains power"));
+        let receiver = open_control_remediation(false);
+        assert!(receiver.description.contains("device state"));
+    }
+}

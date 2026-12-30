@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- New `actuation` scanner: verified LAN actuation. Kasa plugs (TCP 9999) and
+  Denon/Marantz receivers (telnet 23) get a read → act → re-read → restore →
+  re-read probe that demonstrates control without credentials; Hue bridges get
+  a gated verdict (light state requires an app-created user, answered with an
+  "unauthorized user" error body). Kasa multi-outlet devices (EP40 family,
+  per-outlet state under `children`) are toggled per outlet via the `index`
+  dialect. Verified-open devices produce Confirmed findings that feed a fifth
+  attack-path pattern, "Open LAN control", which the previous four patterns
+  never produced on a plug/receiver LAN. New finding titles mean new
+  fingerprints; existing titles are unchanged. The Kasa scanner's own
+  `get_sysinfo`-only allowlist is unchanged — the actuation scanner is a
+  separate scanner with its own command allowlist.
 - OpenSSH: Terrapin (CVE-2023-48795) is decided from the server's key-exchange
   offer, not from the banner version, at standard intensity and above. A server
   that offers strict key exchange, or no affected cipher mode, is no longer
