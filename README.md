@@ -61,7 +61,7 @@ Without the feature the subcommand does not exist.
 
 ## Features
 
-### 39 Security Scanners
+### 40 Security Scanners
 
 Two-phase adaptive scanning: Phase 1 discovers your network, then Phase 2 runs
 deep, targeted checks — only probing services that actually exist on your
@@ -98,6 +98,7 @@ Phase 1 (Discovery)          Phase 2 (Deep Analysis)
 | **Google Cast** | Cast device identification via `eureka_info`, exposed setup endpoint (8008/8443) |
 | **PaperCut** | NG/MF build and edition from 9191 asset paths, CVE-2026-81578/82078 correlation |
 | **TP-Link Kasa** | Unauthenticated local control on 9999 (read-only `get_sysinfo`), geolocation disclosure |
+| **Verified LAN Actuation** | Read→act→re-read→restore probes demonstrating control without credentials (Kasa 9999, AVR telnet 23); Hue bridges get a gated verdict |
 | **Tuya local** | Passive broadcast leak on UDP 6666/6667, control port 6668 |
 | **Hikvision SADP** | UDP 37020 discovery, firmware build date floor, CVE correlation |
 | **Modbus/SunSpec** | Inverters, batteries and EV chargers on 502, SunSpec identification (read-only) |
@@ -129,7 +130,7 @@ Phase 1 (Discovery)          Phase 2 (Deep Analysis)
 | **Client-Side LAN Exposure** | Devices attacked as *clients* of a hostile LAN service (no listening port to scan) |
 | **Passive WiFi** | 802.11 frame analysis, rogue AP detection, deauth attacks *(`rikitikitavi monitor`, feature `monitor`)* |
 
-The 39 registered scanners are every row above except two: Passive WiFi, which is
+The 40 registered scanners are every row above except two: Passive WiFi, which is
 not in `ScannerRegistry` and runs only through the `monitor` command, and
 Matter / Thread, which is a capability of the mDNS/SSDP scanner rather than a
 scanner of its own.
@@ -730,7 +731,7 @@ This is a 9-crate Rust workspace under `crates/`:
 | `rikitikitavi-core` | `Severity`, `Confidence`, `Perspective`, `ScanError` | none |
 | `rikitikitavi-models` | `Finding`, `Device`, `ScanContext`, `ScanResults`, config types, OCSF structs | core |
 | `rikitikitavi-network` | ARP, routes, interfaces, WiFi, host sweep, PTR and NBSTAT lookups, public IP, EPSS fetch | none |
-| `rikitikitavi-scanners` | `Scanner` trait, `ScannerRegistry`, the 39 scanners, remediation templates, embedded fingerprint tables | core, models, network |
+| `rikitikitavi-scanners` | `Scanner` trait, `ScannerRegistry`, the 40 scanners, remediation templates, embedded fingerprint tables | core, models, network |
 | `rikitikitavi-analysis` | Risk score, device grades, scan diff and history, attack paths, priority actions, KEV/Vulnrichment, OWASP tags, declarative rules | core, models |
 | `rikitikitavi-export` | JSON, CSV, HTML, OCSF, Prometheus, fix plan, segment plan | core, models, analysis |
 | `rikitikitavi-tui` | ratatui + crossterm terminal UI | core, models, export, analysis |

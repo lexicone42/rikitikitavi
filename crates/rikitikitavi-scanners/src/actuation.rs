@@ -14,8 +14,9 @@
 //! Cloud-only controls (MyQ-class) have no LAN surface and are out of scope.
 //!
 //! Every probe is bounded: connect, IO and per-read timeouts, capped response
-//! buffers, and a hard command allowlist per protocol. Mutating commands are
-//! always restored to the state read before the probe.
+//! buffers; commands are fixed per-protocol literals. Mutating commands are
+//! restored to the state read before the probe, and each finding records
+//! whether the restore was observed.
 
 use async_trait::async_trait;
 use rikitikitavi_core::{Confidence, Perspective, ScanError, Severity};
@@ -81,7 +82,7 @@ fn kasa_targets(info: &kasa::Sysinfo) -> Vec<KasaTarget> {
     info.child_states
         .iter()
         .enumerate()
-        .filter(|(_, state)| **state <= 1)
+        .filter(|(_, state)| state.is_some_and(|s| s <= 1))
         .map(|(index, _)| KasaTarget::Outlet(index))
         .collect()
 }
@@ -90,7 +91,7 @@ fn kasa_targets(info: &kasa::Sysinfo) -> Vec<KasaTarget> {
 fn kasa_observe(info: &kasa::Sysinfo, target: KasaTarget) -> Option<u8> {
     match target {
         KasaTarget::Relay => info.relay_state,
-        KasaTarget::Outlet(index) => info.child_states.get(index).copied(),
+        KasaTarget::Outlet(index) => info.child_states.get(index).copied().flatten(),
     }
 }
 
@@ -113,6 +114,30 @@ fn kasa_set_relay_variants(target: KasaTarget, state: u8) -> Vec<String> {
             serde_json::json!({"system": {"set_relay_state": {"relay_state": state, "index": index}}})
                 .to_string(),
         ],
+    }
+}
+
+/// Restore outcome shared by the Kasa and AVR findings: the description
+/// phrase, the compact evidence text, and the confidence it implies. A
+/// finding is Confirmed only when the post-restore re-read shows the
+/// original state.
+fn restore_outcome<T: PartialEq>(initial: &T, restored: Option<T>) -> (String, String, Confidence) {
+    match restored {
+        Some(v) if v == *initial => (
+            "restored the original state".to_owned(),
+            "restored".to_owned(),
+            Confidence::Confirmed,
+        ),
+        Some(_) => (
+            "restored toward the original (re-read not confirmed)".to_owned(),
+            "restore not confirmed".to_owned(),
+            Confidence::Probable,
+        ),
+        None => (
+            "restored toward the original (re-read unobserved)".to_owned(),
+            "restore unobserved".to_owned(),
+            Confidence::Probable,
+        ),
     }
 }
 
@@ -159,9 +184,9 @@ async fn kasa_actuation(ip: IpAddr, port: u16) -> Option<Finding> {
     let restored = kasa::read_sysinfo(ip, port)
         .await
         .and_then(|info| kasa_observe(&info, target));
+    let (restore_phrase, restore_text, confidence) = restore_outcome(&initial, restored);
 
     let label = before.label();
-    let restored_text = restored.map_or_else(|| "unobserved".to_owned(), |v| v.to_string());
     let state_name = match target {
         KasaTarget::Relay => "relay_state".to_owned(),
         KasaTarget::Outlet(outlet) => format!("outlet {outlet} state"),
@@ -179,20 +204,20 @@ async fn kasa_actuation(ip: IpAddr, port: u16) -> Option<Finding> {
             &format!(
                 "The {label} at {ip}:{port} accepted an anonymous relay command over its \
                  LAN control port and changed state: the scan read the current state, sent \
-                 the set command with no credentials, observed the new state, and restored \
-                 the original ({restored_text}). The Kasa LAN protocol carries no \
-                 authentication, so any host on this L2 segment can operate the device."
+                 the set command with no credentials, observed the new state, and \
+                 {restore_phrase}. The Kasa LAN protocol carries no authentication, so \
+                 any host on this L2 segment can operate the device."
             ),
             severity,
         )
-        .with_confidence(Confidence::Confirmed)
+        .with_confidence(confidence)
         .with_ip(ip)
         .with_port(port)
         .with_service("kasa")
         .with_cwe("CWE-306")
         .with_remediation(open_control_remediation(before.switches_mains))
         .with_evidence(format!(
-            "{state_name} {initial}->{flipped} restored to {restored_text}; payload {}",
+            "{state_name} {initial}->{flipped}; {restore_text}; payload {}",
             kasa_set_relay_variants(target, flipped)[index]
         ))
         .with_references(refs![KASA_PROTOCOL_REF]),
@@ -221,6 +246,16 @@ fn parse_denon_power(text: &str) -> Option<DenonPower> {
         }
     }
     None
+}
+
+/// AVR power-set command variants for one state, tried in order until the
+/// re-read confirms. The X1800H accepts the keyword form; older receivers
+/// take the numeric `PW00`/`PW01` form.
+const fn denon_power_set_variants(state: DenonPower) -> [&'static str; 2] {
+    match state {
+        DenonPower::On => ["PWON", "PW01"],
+        DenonPower::Standby => ["PWSTANDBY", "PW00"],
+    }
 }
 
 /// Parse an AVR volume line: `MV` followed by digits in tenths of a dB
@@ -288,38 +323,39 @@ async fn denon_actuation(ip: IpAddr, port: u16) -> Option<Finding> {
         DenonPower::On => DenonPower::Standby,
         DenonPower::Standby => DenonPower::On,
     };
-    let target_cmd = match target {
-        DenonPower::On => "PWON",
-        DenonPower::Standby => "PWSTANDBY",
-    };
 
-    let _ = denon_cmd(&mut stream, target_cmd).await;
-    tokio::time::sleep(AVR_SETTLE).await;
-    let after = denon_cmd(&mut stream, "PW?")
-        .await
-        .as_deref()
-        .and_then(parse_denon_power);
+    // Each set tries the keyword dialect, then the numeric one; the re-read
+    // decides. Restore is attempted on every path that sent a set, so the
+    // receiver never keeps the flipped state on a failed re-read.
+    let mut after = None;
+    for cmd in denon_power_set_variants(target) {
+        let _ = denon_cmd(&mut stream, cmd).await;
+        tokio::time::sleep(AVR_SETTLE).await;
+        after = denon_cmd(&mut stream, "PW?")
+            .await
+            .as_deref()
+            .and_then(parse_denon_power);
+        if after == Some(target) {
+            break;
+        }
+    }
+    let mut restored = None;
+    for cmd in denon_power_set_variants(initial) {
+        let _ = denon_cmd(&mut stream, cmd).await;
+        tokio::time::sleep(AVR_SETTLE).await;
+        restored = denon_cmd(&mut stream, "PW?")
+            .await
+            .as_deref()
+            .and_then(parse_denon_power);
+        if restored == Some(initial) {
+            break;
+        }
+    }
     if after != Some(target) {
         tracing::debug!(%ip, "AVR power command did not take effect");
         return None;
     }
-
-    let restore_cmd = match initial {
-        DenonPower::On => "PWON",
-        DenonPower::Standby => "PWSTANDBY",
-    };
-    let _ = denon_cmd(&mut stream, restore_cmd).await;
-    tokio::time::sleep(AVR_SETTLE).await;
-    let restored = denon_cmd(&mut stream, "PW?")
-        .await
-        .as_deref()
-        .and_then(parse_denon_power);
-
-    let restored_text = match restored {
-        Some(state) if state == initial => "restored".to_owned(),
-        Some(_) => "restore not confirmed".to_owned(),
-        None => "restore unobserved".to_owned(),
-    };
+    let (restore_phrase, restore_text, confidence) = restore_outcome(&initial, restored);
     let volume_text = volume.map_or_else(|| "unreadable".to_owned(), |v| format!("MV{v}"));
 
     Some(
@@ -330,20 +366,19 @@ async fn denon_actuation(ip: IpAddr, port: u16) -> Option<Finding> {
                 "The Denon/Marantz receiver at {ip}:{port} accepted an anonymous power \
                  command over its telnet control protocol: the scan read the power state, \
                  sent the set command with no credentials, observed the new state, and \
-                 restored the original ({restored_text}). Volume at scan time: \
-                 {volume_text}. Any host on the LAN can operate the receiver; the control \
-                 protocol has no authentication."
+                 {restore_phrase}. Volume at scan time: {volume_text}. Any host on the \
+                 LAN can operate the receiver; the control protocol has no authentication."
             ),
             Severity::Medium,
         )
-        .with_confidence(Confidence::Confirmed)
+        .with_confidence(confidence)
         .with_ip(ip)
         .with_port(port)
         .with_service("Telnet")
         .with_cwe("CWE-306")
         .with_remediation(open_control_remediation(false))
         .with_evidence(format!(
-            "power {initial:?}->{target:?} ({restored_text}); volume {volume_text}"
+            "power {initial:?}->{target:?} ({restore_text}); volume {volume_text}"
         ))
         .with_references(refs![AVR_PROTOCOL_REF, AVR_HA_REF]),
     )
@@ -372,9 +407,18 @@ fn is_hue_bridge(device: &Device) -> bool {
     vendor.contains("philips") || vendor.contains("signify") || hostname.contains("hue")
 }
 
-async fn hue_gate(client: &reqwest::Client, ip: IpAddr, port: u16) -> Option<Finding> {
+/// The gate-probe URL. IPv6 literals need brackets in the authority.
+fn hue_api_url(ip: IpAddr, port: u16) -> String {
     let scheme = if port == 443 { "https" } else { "http" };
-    let url = format!("{scheme}://{ip}:{port}/api/{HUE_PROBE_USER}/lights");
+    let authority = match ip {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => format!("[{v6}]"),
+    };
+    format!("{scheme}://{authority}:{port}/api/{HUE_PROBE_USER}/lights")
+}
+
+async fn hue_gate(client: &reqwest::Client, ip: IpAddr, port: u16) -> Option<Finding> {
+    let url = hue_api_url(ip, port);
     let resp = client.get(&url).send().await.ok()?;
     let body = crate::http_util::read_body_capped(resp, MAX_HUE_BYTES).await;
     let gate = parse_hue_control_gate(&body)?;
@@ -567,6 +611,63 @@ mod tests {
         );
         assert_eq!(parse_denon_power("no power here"), None);
         assert_eq!(parse_denon_power(""), None);
+    }
+
+    #[test]
+    fn denon_power_set_variants_try_keyword_first() {
+        assert_eq!(denon_power_set_variants(DenonPower::On), ["PWON", "PW01"]);
+        assert_eq!(
+            denon_power_set_variants(DenonPower::Standby),
+            ["PWSTANDBY", "PW00"]
+        );
+    }
+
+    #[test]
+    fn restore_outcome_downgrades_unconfirmed_restores() {
+        let (phrase, text, conf) = restore_outcome(&0u8, Some(0));
+        assert!(phrase.contains("restored the original"));
+        assert_eq!(text, "restored");
+        assert_eq!(conf, Confidence::Confirmed);
+
+        let (phrase, text, conf) = restore_outcome(&0u8, Some(1));
+        assert!(phrase.contains("not confirmed"));
+        assert_eq!(text, "restore not confirmed");
+        assert_eq!(conf, Confidence::Probable);
+
+        let (phrase, text, conf) = restore_outcome(&0u8, None);
+        assert!(phrase.contains("unobserved"));
+        assert_eq!(text, "restore unobserved");
+        assert_eq!(conf, Confidence::Probable);
+    }
+
+    #[test]
+    fn hue_api_url_brackets_ipv6() {
+        let v4: IpAddr = "192.168.1.169".parse().unwrap();
+        let v6: IpAddr = "fe80::1".parse().unwrap();
+        assert_eq!(
+            hue_api_url(v4, 80),
+            "http://192.168.1.169:80/api/rikitikitavi/lights"
+        );
+        assert_eq!(
+            hue_api_url(v6, 80),
+            "http://[fe80::1]:80/api/rikitikitavi/lights"
+        );
+    }
+
+    #[test]
+    fn kasa_outlet_positions_survive_children_without_state() {
+        // A child lacking `state` must not shift later outlets' indices.
+        let strip = kasa::parse_sysinfo(
+            r#"{"system":{"get_sysinfo":{"model":"HS300","children":[{"id":"a"},{"state":1},{"state":0}]}}}"#,
+        )
+        .unwrap();
+        assert_eq!(kasa_observe(&strip, KasaTarget::Outlet(0)), None);
+        assert_eq!(kasa_observe(&strip, KasaTarget::Outlet(1)), Some(1));
+        assert_eq!(kasa_observe(&strip, KasaTarget::Outlet(2)), Some(0));
+        assert_eq!(
+            kasa_targets(&strip),
+            vec![KasaTarget::Outlet(1), KasaTarget::Outlet(2)]
+        );
     }
 
     #[test]

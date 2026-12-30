@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- Actuation fixes from the code-review panel: the restore guarantee is now
+  honest — findings are Confirmed only when the post-restore re-read shows the
+  original state (Probable otherwise); the AVR probe attempts restore on every
+  path that sent a set command, and its set tries the numeric `PW00`/`PW01`
+  dialect when the keyword form does not take. Kasa per-outlet states align to
+  child position — a child without `state` no longer shifts later outlets
+  (`child_states` is now `Vec<Option<u8>>`). The Hue gate probe brackets IPv6
+  URLs. `actuation` joins `REPLAYABLE` (probes go only to discovered devices
+  and restore state). README scanner count is 40, with an actuation row; the
+  phantom "command allowlist" claims (actuation module doc, `kasa::frame` doc,
+  the entry below) now describe the fixed per-protocol literals. Finding titles
+  and fingerprints are unchanged; statuses move Confirmed→Probable only when
+  the restore re-read is unconfirmed — not observed on the current LAN.
 - Dependencies: `url` 2.5.9 (nested-`blob:` stack overflow,
   RUSTSEC-2026-0592), `serde_json` 1.0.157, `cookie` 0.18.4.
 - KEV snapshot refreshed to catalog 2026.12.30 (1,781 → 1,882 CVEs),
@@ -26,7 +39,7 @@
   never produced on a plug/receiver LAN. New finding titles mean new
   fingerprints; existing titles are unchanged. The Kasa scanner's own
   `get_sysinfo`-only allowlist is unchanged — the actuation scanner is a
-  separate scanner with its own command allowlist.
+  separate scanner sending fixed per-protocol command literals.
 - OpenSSH: Terrapin (CVE-2023-48795) is decided from the server's key-exchange
   offer, not from the banner version, at standard intensity and above. A server
   that offers strict key exchange, or no affected cipher mode, is no longer

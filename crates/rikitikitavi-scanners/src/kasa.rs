@@ -83,7 +83,8 @@ fn build_request(command: &str) -> Option<Vec<u8>> {
 
 /// Frame a command as `u32` big-endian length + ciphertext, with no
 /// allowlist: each scanner enforces its own command set at its boundary
-/// (see [`ALLOWED_COMMANDS`] and `actuation`'s control allowlist).
+/// (the read-only kasa scanner goes through [`build_request`] and
+/// [`ALLOWED_COMMANDS`]; the actuation scanner sends fixed literals).
 pub(crate) fn frame(command: &str) -> Vec<u8> {
     let body = encrypt(command.as_bytes());
     // Command bodies are small JSON; the length cannot exceed u32 in practice.
@@ -120,9 +121,10 @@ pub(crate) struct Sysinfo {
     pub switches_mains: bool,
     /// Current relay state (0/1) for devices that report one.
     pub relay_state: Option<u8>,
-    /// Per-outlet states (0/1) for multi-outlet devices (EP40 family), which
-    /// report `children` instead of a top-level `relay_state`.
-    pub child_states: Vec<u8>,
+    /// Per-outlet states for multi-outlet devices (EP40 family), which
+    /// report `children` instead of a top-level `relay_state`. One entry per
+    /// child, in child order; `None` when a child reports no `state`.
+    pub child_states: Vec<Option<u8>>,
     /// Configured latitude/longitude, when set to something other than 0,0.
     pub location: Option<(f64, f64)>,
 }
@@ -186,8 +188,12 @@ pub(crate) fn parse_sysinfo(text: &str) -> Option<Sysinfo> {
         .map(|children| {
             children
                 .iter()
-                .filter_map(|child| child.get("state").and_then(Json::as_u64))
-                .filter_map(|v| u8::try_from(v).ok())
+                .map(|child| {
+                    child
+                        .get("state")
+                        .and_then(Json::as_u64)
+                        .and_then(|v| u8::try_from(v).ok())
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -1065,8 +1071,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(info.relay_state, None);
-        assert_eq!(info.child_states, vec![1, 0]);
+        assert_eq!(info.child_states, vec![Some(1), Some(0)]);
         assert!(info.switches_mains);
+    }
+
+    #[test]
+    fn child_states_keep_position_when_a_child_lacks_state() {
+        // Actuation addresses outlets by position; a child without `state`
+        // must not shift the later entries.
+        let info = parse_sysinfo(
+            r#"{"system":{"get_sysinfo":{"model":"EP40(US)","children":[{"id":"a"},{"state":0}]}}}"#,
+        )
+        .unwrap();
+        assert_eq!(info.child_states, vec![None, Some(0)]);
     }
 
     #[test]

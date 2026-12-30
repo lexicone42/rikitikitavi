@@ -14,6 +14,7 @@ use tracing::Instrument as _;
 
 /// Scanners whose probes go only to hosts in `discovered_devices` or inside `target_network`.
 pub const REPLAYABLE: &[&str] = &[
+    "actuation",
     "cast",
     "credentials",
     "database",
