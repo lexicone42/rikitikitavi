@@ -428,7 +428,7 @@ mod tests {
     }
 
     proptest! {
-        /// diff(a, b) mirrors diff(b, a): new<->resolved, new_devices<->disappeared,
+        /// diff(a, b) mirrors diff(b, a): new<->resolved, `new_devices`<->disappeared,
         /// unchanged equal, severity changes swapped.
         #[test]
         fn prop_diff_symmetric(
@@ -501,7 +501,7 @@ mod tests {
             assert!(!diff.has_changes());
         }
 
-        /// new + resolved + unchanged + severity_changed covers all findings.
+        /// new + resolved + unchanged + `severity_changed` covers all findings.
         #[test]
         fn prop_diff_covers_all_findings(
             old_findings in proptest::collection::vec(arb_finding(), 0..15),

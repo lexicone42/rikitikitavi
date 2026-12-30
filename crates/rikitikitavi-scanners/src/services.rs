@@ -3776,21 +3776,21 @@ mod tests {
     }
 
     proptest! {
-        /// classify_http_server never panics on arbitrary strings
+        /// `classify_http_server` never panics on arbitrary strings
         #[test]
         fn prop_classify_http_server_no_panic(server in ".*") {
             let ip: IpAddr = "10.0.0.1".parse().unwrap();
             let _ = classify_http_server(ip, 80, &server);
         }
 
-        /// classify_banner never panics on arbitrary strings
+        /// `classify_banner` never panics on arbitrary strings
         #[test]
         fn prop_classify_banner_no_panic(banner in ".*", port in 1_u16..=65535_u16) {
             let ip: IpAddr = "10.0.0.1".parse().unwrap();
             let _ = classify_banner(ip, port, &banner);
         }
 
-        /// extract_ssh_major_version never panics on arbitrary strings
+        /// `extract_ssh_major_version` never panics on arbitrary strings
         #[test]
         fn prop_extract_ssh_version_no_panic(banner in ".*") {
             let _ = extract_ssh_major_version(&banner);

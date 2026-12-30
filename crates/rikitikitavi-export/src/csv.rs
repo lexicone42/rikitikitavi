@@ -275,7 +275,7 @@ mod tests {
             assert!(!cell.starts_with(FORMULA_TRIGGERS), "formula-leading cell: {escaped:?}");
         }
 
-        /// csv_escape preserves the original content (can be unescaped) apart from the `'` guard.
+        /// `csv_escape` preserves the original content (can be unescaped) apart from the `'` guard.
         #[test]
         fn prop_csv_escape_roundtrip(input in proptest::prelude::any::<String>()) {
             let escaped = csv_escape(&input);

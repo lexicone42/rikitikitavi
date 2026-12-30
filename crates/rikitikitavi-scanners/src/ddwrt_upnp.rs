@@ -483,7 +483,7 @@ mod tests {
             }
         }
 
-        /// Any extracted os_version token is a substring of the banner (survey #19).
+        /// Any extracted `os_version` token is a substring of the banner (survey #19).
         #[test]
         fn banner_os_version_is_a_substring(server in ".*") {
             if let Some(token) = banner_os_version(&server) {

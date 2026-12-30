@@ -624,7 +624,7 @@ en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
             let _ = parse_macos_hex_netmask(&input);
         }
 
-        /// mask_to_prefix always returns a value in [0, 32].
+        /// `mask_to_prefix` always returns a value in [0, 32].
         #[test]
         fn prop_mask_to_prefix_bounded(octets in proptest::array::uniform4(0_u8..=255)) {
             let mask = Ipv4Addr::new(octets[0], octets[1], octets[2], octets[3]);

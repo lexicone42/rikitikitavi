@@ -29,13 +29,11 @@ async fn check_http_redirect(ip: IpAddr) -> Option<bool> {
 
     let url = format!("http://{ip}/");
     client.get(&url).send().await.ok().map(|resp| {
-        if resp.status().is_redirection() {
-            resp.headers()
+        resp.status().is_redirection()
+            && resp
+                .headers()
                 .get("location")
                 .is_some_and(|location| location.to_str().unwrap_or("").starts_with("https://"))
-        } else {
-            false
-        }
     })
 }
 

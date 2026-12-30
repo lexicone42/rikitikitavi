@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Dependencies: `url` 2.5.9 (nested-`blob:` stack overflow,
+  RUSTSEC-2026-0592), `serde_json` 1.0.157, `cookie` 0.18.4.
 - New `actuation` scanner: verified LAN actuation. Kasa plugs (TCP 9999) and
   Denon/Marantz receivers (telnet 23) get a read → act → re-read → restore →
   re-read probe that demonstrates control without credentials; Hue bridges get

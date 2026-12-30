@@ -509,13 +509,13 @@ mod tests {
     }
 
     proptest::proptest! {
-        /// audit_wlan never panics on arbitrary WLAN configs.
+        /// `audit_wlan` never panics on arbitrary WLAN configs.
         #[test]
         fn prop_audit_wlan_no_panic(wlan in arb_wlan()) {
             let _ = audit_wlan(&wlan);
         }
 
-        /// audit_wlan returns only valid Severity levels in findings.
+        /// `audit_wlan` returns only valid Severity levels in findings.
         #[test]
         fn prop_audit_wlan_valid_findings(wlan in arb_wlan()) {
             let findings = audit_wlan(&wlan);
@@ -540,7 +540,7 @@ mod tests {
             }
         }
 
-        /// audit_firewall_rules never panics on arbitrary rules.
+        /// `audit_firewall_rules` never panics on arbitrary rules.
         #[test]
         fn prop_audit_firewall_no_panic(rules in proptest::collection::vec(arb_firewall_rule(), 0..10)) {
             let _ = audit_firewall_rules(&rules);

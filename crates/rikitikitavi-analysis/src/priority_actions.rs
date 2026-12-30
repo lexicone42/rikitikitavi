@@ -239,7 +239,7 @@ mod tests {
     }
 
     proptest! {
-        /// generate_priority_actions never panics
+        /// `generate_priority_actions` never panics
         #[test]
         fn prop_no_panic(count in 0_usize..=20) {
             let findings: Vec<Finding> = (0..count)

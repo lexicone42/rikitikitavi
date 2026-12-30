@@ -3320,7 +3320,7 @@ mod tests {
             }
         }
 
-        /// classify_missing_headers never panics with any combination of bools
+        /// `classify_missing_headers` never panics with any combination of bools
         #[test]
         fn prop_classify_missing_headers_no_panic(
             hsts in any::<bool>(),
@@ -3343,20 +3343,20 @@ mod tests {
             assert_eq!(findings.len(), expected as usize);
         }
 
-        /// classify_server_header never panics on arbitrary strings
+        /// `classify_server_header` never panics on arbitrary strings
         #[test]
         fn prop_classify_server_header_no_panic(server in ".*", port in 1_u16..=65535_u16) {
             let ip: IpAddr = "10.0.0.1".parse().unwrap();
             let _ = classify_server_header(ip, port, &server);
         }
 
-        /// is_default_page never panics on arbitrary strings
+        /// `is_default_page` never panics on arbitrary strings
         #[test]
         fn prop_is_default_page_no_panic(body in ".*") {
             let _ = is_default_page(&body);
         }
 
-        /// is_directory_listing never panics on arbitrary strings
+        /// `is_directory_listing` never panics on arbitrary strings
         #[test]
         fn prop_is_directory_listing_no_panic(body in ".*") {
             let _ = is_directory_listing(&body);

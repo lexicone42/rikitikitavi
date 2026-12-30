@@ -601,7 +601,7 @@ mod tests {
     }
 
     proptest! {
-        /// PortRange::Custom roundtrip with arbitrary Vec<u16>
+        /// `PortRange::Custom` roundtrip with arbitrary Vec<u16>
         #[test]
         fn prop_port_range_custom_roundtrip(ports in proptest::collection::vec(1_u16..=65535_u16, 0..20)) {
             let range = PortRange::Custom(ports.clone());

@@ -103,7 +103,7 @@ mod tests {
     }
 
     proptest! {
-        /// AttackPath JSON roundtrip with arbitrary names
+        /// `AttackPath` JSON roundtrip with arbitrary names
         #[test]
         fn prop_attack_path_roundtrip(name in "[a-zA-Z0-9 ]{1,30}", desc in "[a-zA-Z0-9 ]{1,60}") {
             let path = AttackPath {

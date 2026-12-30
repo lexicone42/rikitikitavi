@@ -1270,7 +1270,7 @@ mod tests {
             let _ = classify_tls_response(&data);
         }
 
-        /// Only a handshake record whose first message is ServerHello classifies as one.
+        /// Only a handshake record whose first message is `ServerHello` classifies as one.
         #[test]
         fn prop_server_hello_requires_handshake_record(
             data in proptest::collection::vec(any::<u8>(), 0..256)

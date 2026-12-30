@@ -135,7 +135,7 @@ mod tests {
     }
 
     proptest! {
-        /// to_json_string never panics and always produces valid JSON
+        /// `to_json_string` never panics and always produces valid JSON
         #[test]
         fn prop_json_always_valid(risk in 0.0_f64..=100.0_f64, duration in 0_u64..=3600_u64) {
             let results = ScanResults {

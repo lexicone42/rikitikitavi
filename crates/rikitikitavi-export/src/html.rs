@@ -685,7 +685,7 @@ mod tests {
     }
 
     proptest! {
-        /// render_html_report never panics on arbitrary risk scores
+        /// `render_html_report` never panics on arbitrary risk scores
         #[test]
         fn prop_render_html_no_panic(risk_score in 0.0_f64..=100.0_f64) {
             let results = make_results(Vec::new(), risk_score);
@@ -693,7 +693,7 @@ mod tests {
             assert!(html.contains("<!DOCTYPE html>"));
         }
 
-        /// html_escape handles arbitrary strings without panicking
+        /// `html_escape` handles arbitrary strings without panicking
         #[test]
         fn prop_html_escape_no_panic(input in ".*") {
             let escaped = html_escape(&input);

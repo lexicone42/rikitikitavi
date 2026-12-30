@@ -953,7 +953,7 @@ mod tests {
             let _ = parse_snmp_response(&data);
         }
 
-        /// read_ber_tlv never panics and never reports a range past the buffer.
+        /// `read_ber_tlv` never panics and never reports a range past the buffer.
         #[test]
         fn prop_read_ber_tlv_in_bounds(data in proptest::collection::vec(any::<u8>(), 0..512)) {
             if let Some((_, off, len)) = read_ber_tlv(&data) {

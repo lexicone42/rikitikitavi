@@ -1568,7 +1568,7 @@ mod tests {
 
         // ── classify_plex boundary monotonicity (survey #6) ─────────
 
-        /// Plex2Shell and CVE-2020-5741 are downward-closed: if a version is
+        /// `Plex2Shell` and CVE-2020-5741 are downward-closed: if a version is
         /// flagged, every lower version is too.
         #[test]
         fn prop_classify_plex_floors_are_downward_closed(
@@ -1585,7 +1585,7 @@ mod tests {
             }
         }
 
-        /// The CVE list is non-empty exactly for the Plex2Shell verdict.
+        /// The CVE list is non-empty exactly for the `Plex2Shell` verdict.
         #[test]
         fn prop_plex_cves_agree_with_the_verdict(
             v in proptest::collection::vec(0u32..12_000, 1..5),

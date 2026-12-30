@@ -959,7 +959,7 @@ mod tests {
             let _ = parse_server_info(&text);
         }
 
-        /// Nor can any body reach the OctoPrint parser and panic.
+        /// Nor can any body reach the `OctoPrint` parser and panic.
         #[test]
         fn octoprint_parser_never_panics(body in ".*") {
             let _ = parse_octoprint_version(&body);

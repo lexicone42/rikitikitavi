@@ -888,13 +888,13 @@ mod tests {
     // ── Proptests ───────────────────────────────────────────────────
 
     proptest! {
-        /// port_to_service never panics on any u16
+        /// `port_to_service` never panics on any u16
         #[test]
         fn prop_port_to_service_no_panic(port in 0_u16..=u16::MAX) {
             let _ = port_to_service(port);
         }
 
-        /// classify_port always returns a valid Finding for any port
+        /// `classify_port` always returns a valid Finding for any port
         #[test]
         fn prop_classify_port_valid(
             a in 0_u8..=255_u8,
