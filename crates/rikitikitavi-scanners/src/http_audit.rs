@@ -291,9 +291,12 @@ fn synology_hosts(findings: &[Finding], devices: &[Device]) -> HashSet<IpAddr> {
 /// rsync daemon port.
 const RSYNC_PORT: u16 = 873;
 
-/// True for a finding made by [`correlate_synology_rsync`], which no scanner run reproduces.
+/// True for a finding made by [`correlate_synology_rsync`] or
+/// [`correlate_synology_dsm_kev`], which no scanner run reproduces.
 pub fn is_correlated(f: &Finding) -> bool {
-    f.scanner == "http_audit" && f.affected_port == Some(RSYNC_PORT)
+    f.scanner == "http_audit"
+        && (f.affected_port == Some(RSYNC_PORT)
+            || f.title.starts_with("Synology DSM may be affected"))
 }
 
 /// IPs with an rsync daemon: nuclei `rsyncd-service-detect`, or TCP 873 open.
@@ -366,6 +369,49 @@ pub fn correlate_synology_rsync(findings: &[Finding], devices: &[Device]) -> Vec
             })
             .with_references(refs![
                 "https://www.synology.com/en-global/security/advisory/Synology_SA_26_19",
+            ])
+        })
+        .collect()
+}
+
+/// One Medium/Inferred finding per Synology host for CVE-2024-10441
+/// (Synology-SA-24:20, CISA KEV). The DSM build is unknown, so the CVE is
+/// not confirmed.
+#[must_use]
+pub fn correlate_synology_dsm_kev(findings: &[Finding], devices: &[Device]) -> Vec<Finding> {
+    let mut ips: Vec<IpAddr> = synology_hosts(findings, devices).into_iter().collect();
+    ips.sort_unstable();
+    ips.into_iter()
+        .map(|ip| {
+            Finding::new(
+                "http_audit",
+                &format!("Synology DSM may be affected by CVE-2024-10441 on {ip}"),
+                &format!(
+                    "{ip} is identified as a Synology NAS. Synology-SA-24:20 (Pwn2Own 2024) \
+                     lists CVE-2024-10441 (CVSS 9.8, CISA KEV, known ransomware-campaign \
+                     use), a remote-code-execution in the system plugin daemon, fixed in DSM \
+                     7.2-64570-4, 7.2.1-69057-6 and 7.2.2-72806-1 on their branches. The DSM \
+                     build is not readable without signing in, so whether this NAS is patched \
+                     is unknown."
+                ),
+                Severity::Medium,
+            )
+            .with_ip(ip)
+            .with_confidence(rikitikitavi_core::Confidence::Inferred)
+            .with_cve_ids(vec!["CVE-2024-10441".to_owned()])
+            .with_cwe("CWE-116")
+            .with_remediation(Remediation {
+                description: "Verify the DSM build against the SA-24:20 fixed builds.".to_owned(),
+                steps: vec![
+                    "DSM > Control Panel > Update: install the SA-24:20 fix if the build is \
+                     below 7.2-64570-4, 7.2.1-69057-6 or 7.2.2-72806-1 on its branch; the NAS \
+                     may not notify you of the update."
+                        .to_owned(),
+                ],
+                effort: Some("15 minutes".to_owned()),
+            })
+            .with_references(refs![
+                "https://www.synology.com/en-global/security/advisory/Synology_SA_24_20",
             ])
         })
         .collect()
@@ -2356,6 +2402,48 @@ mod tests {
             1
         );
         assert!(correlate_synology_rsync(&[id], &devices).is_empty());
+    }
+
+    #[test]
+    fn dsm_kev_correlation_needs_only_synology() {
+        let nas: IpAddr = "192.168.1.220".parse().unwrap();
+        let other: IpAddr = "192.168.1.30".parse().unwrap();
+        let devices = vec![
+            device_on(nas, Some("Synology Incorporated"), &[5000, 5001]),
+            device_on(other, Some("Raspberry Pi"), &[80]),
+        ];
+        let out = correlate_synology_dsm_kev(&[], &devices);
+        assert_eq!(out.len(), 1);
+        let f = &out[0];
+        assert_eq!(f.affected_ip, Some(nas));
+        assert_eq!(f.affected_port, None);
+        assert_eq!(f.severity, Severity::Medium);
+        assert_eq!(f.confidence, rikitikitavi_core::Confidence::Inferred);
+        assert_eq!(f.cve_ids, ["CVE-2024-10441"]);
+        assert!(f.remediation.is_some());
+        assert!(is_correlated(f));
+    }
+
+    #[test]
+    fn dsm_kev_correlation_from_detection_finding() {
+        // A device with no vendor string, identified only by the NAS probe.
+        let nas: IpAddr = "192.168.1.220".parse().unwrap();
+        let devices = vec![device_on(nas, None, &[5001])];
+        let det = classify_nas_ha(nas, 5001, None, "<title>DiskStation</title>").unwrap();
+        assert_eq!(correlate_synology_dsm_kev(&[det], &devices).len(), 1);
+        assert!(correlate_synology_dsm_kev(&[], &devices).is_empty());
+    }
+
+    #[test]
+    fn is_correlated_covers_both_synology_findings() {
+        let nas: IpAddr = "192.168.1.220".parse().unwrap();
+        let devices = vec![device_on(nas, Some("Synology"), &[873])];
+        let rsync = correlate_synology_rsync(&[], &devices);
+        let dsm = correlate_synology_dsm_kev(&[], &devices);
+        assert!(is_correlated(&rsync[0]));
+        assert!(is_correlated(&dsm[0]));
+        let plain = classify_nas_ha(nas, 5001, None, "<title>DiskStation</title>").unwrap();
+        assert!(!is_correlated(&plain));
     }
 
     #[test]

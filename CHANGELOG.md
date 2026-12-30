@@ -4,6 +4,17 @@
 
 - Dependencies: `url` 2.5.9 (nested-`blob:` stack overflow,
   RUSTSEC-2026-0592), `serde_json` 1.0.157, `cookie` 0.18.4.
+- KEV snapshot refreshed to catalog 2026.12.30 (1,781 → 1,882 CVEs),
+  including CVE-2024-10441 (Synology DSM). No existing finding carried one
+  of the 101 added CVEs, so flags on current findings are unchanged; the
+  refresh carries the Synology finding below.
+- New `http_audit` correlation: one Medium/Inferred finding per Synology
+  host, "Synology DSM may be affected by CVE-2024-10441 on {ip}"
+  (Synology-SA-24:20, Pwn2Own 2024, CVSS 9.8, known ransomware-campaign
+  use). The DSM build is not readable without signing in, so the CVE stays
+  unconfirmed; the finding records the fixed builds and points at
+  Control Panel > Update. New title = new fingerprint; existing titles are
+  unchanged.
 - New `actuation` scanner: verified LAN actuation. Kasa plugs (TCP 9999) and
   Denon/Marantz receivers (telnet 23) get a read → act → re-read → restore →
   re-read probe that demonstrates control without credentials; Hue bridges get

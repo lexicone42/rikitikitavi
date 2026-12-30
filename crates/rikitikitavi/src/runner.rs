@@ -763,9 +763,15 @@ async fn run_scan_inner(
 
     post_enrich_devices(&mut ctx.discovered_devices, &all_findings);
     rikitikitavi_scanners::hue::suppress_bridge_admin_no_auth(&mut all_findings);
-    let correlated = rikitikitavi_scanners::http_audit::correlate_synology_rsync(
+    let mut correlated = rikitikitavi_scanners::http_audit::correlate_synology_rsync(
         &all_findings,
         &ctx.discovered_devices,
+    );
+    correlated.extend(
+        rikitikitavi_scanners::http_audit::correlate_synology_dsm_kev(
+            &all_findings,
+            &ctx.discovered_devices,
+        ),
     );
 
     let pre_dedup = all_findings.len();
