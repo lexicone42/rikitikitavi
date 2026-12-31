@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Attack paths gain a wireless entry rule: every open or WEP WiFi network
+  (the wifi scanner's Critical grades) becomes a one-step entry path —
+  "Wireless entry: \<ssid\>" — citing the network finding. The SSID comes
+  from the finding's quoted title for naming only; a reformat falls back to
+  "Wireless entry". The rule keys on scanner + severity, so wording changes
+  cannot break it.
 - The terminal report gains an "Attack paths" section (path name, severity,
   step chain) between accepted risk and priority actions, shown when paths
   are generated (`--attack-paths`). Generated paths now come back

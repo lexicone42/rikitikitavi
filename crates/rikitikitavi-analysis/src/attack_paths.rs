@@ -13,11 +13,13 @@ use uuid::Uuid;
 const KASA_CONTROL_PORT: u16 = 9999;
 const AVR_CONTROL_PORT: u16 = 23;
 
-/// Builds attack paths from five fixed finding patterns.
+/// Builds attack paths from six fixed finding patterns.
 /// Paths 1, 3 and 4 chain findings on the same device IP; path 2 matches
 /// network-wide; path 5 chains one device at a time on verified open control.
 ///
-/// Paths come back worst-first (stable sort by severity).
+/// Path 6 marks each `WiFi` network whose encryption is no barrier (open or
+/// WEP) as an entry point. Paths come back worst-first (stable sort by
+/// severity).
 pub fn generate_attack_paths(findings: &[Finding]) -> Vec<AttackPath> {
     tracing::info!(findings_count = findings.len(), "generating attack paths");
     let mut paths = Vec::new();
@@ -44,6 +46,7 @@ pub fn generate_attack_paths(findings: &[Finding]) -> Vec<AttackPath> {
     }
 
     paths.extend(open_control_paths(findings));
+    paths.extend(open_wifi_entry_paths(findings));
 
     // Worst first; the stable sort keeps generation order within a severity.
     paths.sort_by_key(|p| std::cmp::Reverse(p.severity));
@@ -312,6 +315,43 @@ fn open_control_paths(findings: &[Finding]) -> Vec<AttackPath> {
     paths
 }
 
+/// Path 6: wireless entry — open and WEP networks grade Critical from the
+/// wifi scanner; either lets anyone in radio range onto the LAN. One path
+/// per finding, citing it.
+fn open_wifi_entry_paths(findings: &[Finding]) -> Vec<AttackPath> {
+    findings
+        .iter()
+        .filter(|f| f.scanner == "wifi" && f.severity == Severity::Critical)
+        .map(|f| {
+            // Naming only: the SSID sits in quotes in the finding title; a
+            // title reformat falls back to the generic name.
+            let ssid = f.title.split('"').nth(1).unwrap_or("");
+            AttackPath {
+                id: Uuid::new_v4(),
+                name: if ssid.is_empty() {
+                    "Wireless entry".to_owned()
+                } else {
+                    format!("Wireless entry: {ssid}")
+                },
+                description: "The network's encryption is no practical barrier: \
+                              anyone within radio range joins it and reaches \
+                              every device on the LAN."
+                    .to_owned(),
+                severity: f.severity,
+                steps: vec![AttackStep {
+                    order: 1,
+                    title: f.title.clone(),
+                    description: f.description.clone(),
+                    technique: None,
+                    difficulty: AttackDifficulty::Trivial,
+                    finding_id: Some(f.id),
+                }],
+                finding_ids: vec![f.id],
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -560,5 +600,67 @@ mod tests {
             by_name(&paths, &format!("Open LAN control: {HOST_B}")).len(),
             1
         );
+    }
+
+    fn open_wifi(ssid: &str) -> Finding {
+        Finding::new(
+            "wifi",
+            &format!("Open WiFi network: \"{ssid}\""),
+            "desc",
+            Severity::Critical,
+        )
+    }
+
+    #[test]
+    fn open_wifi_entry_path_per_critical_wifi_finding() {
+        let open = open_wifi("testnet");
+        let paths = generate_attack_paths(std::slice::from_ref(&open));
+        let matched = by_name(&paths, "Wireless entry: testnet");
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].steps.len(), 1);
+        assert_eq!(matched[0].steps[0].finding_id, Some(open.id));
+        assert_eq!(matched[0].finding_ids, vec![open.id]);
+        assert_eq!(matched[0].severity, Severity::Critical);
+        assert_eq!(matched[0].steps[0].difficulty, AttackDifficulty::Trivial);
+    }
+
+    #[test]
+    fn wep_network_also_enters() {
+        // WEP grades Critical too; the rule keys on scanner + severity,
+        // not on the title wording.
+        let wep = Finding::new(
+            "wifi",
+            "WEP-encrypted network: \"wepnet\"",
+            "desc",
+            Severity::Critical,
+        );
+        let paths = generate_attack_paths(std::slice::from_ref(&wep));
+        assert_eq!(by_name(&paths, "Wireless entry: wepnet").len(), 1);
+    }
+
+    #[test]
+    fn open_wifi_entry_ignores_stronger_wifi_findings() {
+        // Hidden (Low), encryption info (Info): not entry paths.
+        let hidden = Finding::new("wifi", "Hidden network detected", "desc", Severity::Low);
+        let enc = Finding::new(
+            "wifi",
+            "WiFi \"orzammar\": WPA3-SAE",
+            "desc",
+            Severity::Info,
+        );
+        let paths = generate_attack_paths(&[hidden, enc]);
+        assert!(paths.is_empty());
+    }
+
+    #[test]
+    fn open_wifi_entry_name_falls_back_without_quoted_ssid() {
+        let odd = Finding::new(
+            "wifi",
+            "Open WiFi network (reformatted)",
+            "desc",
+            Severity::Critical,
+        );
+        let paths = generate_attack_paths(std::slice::from_ref(&odd));
+        assert_eq!(by_name(&paths, "Wireless entry").len(), 1);
     }
 }
