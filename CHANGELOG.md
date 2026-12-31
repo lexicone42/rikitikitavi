@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Attack path 5 cites a host's open-control verdict by scanner and port
+  (kasa :9999, credentials :23) instead of a title substring, so a title
+  rename can no longer break the chain silently. On EP40-class devices,
+  where the firmware CVE finding replaces the control finding, the path's
+  first step is now that CVE finding instead of no step. Adds a
+  rename-proof test and first coverage of the credentials branch. Titles
+  and fingerprints unchanged.
 - The `actuation` scanner streams findings per device (`scan_collecting`
   override, the hue idiom): if its budget (4× the estimate, 240 s here) runs
   out mid-scan, the devices that finished keep their findings instead of the

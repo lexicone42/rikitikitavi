@@ -7,6 +7,12 @@ use rikitikitavi_models::finding::Finding;
 use rikitikitavi_core::{Confidence, Severity};
 use uuid::Uuid;
 
+/// Control-plane ports of the verdicts path 5 cites (Kasa, Denon/Marantz).
+/// Matching is structural (scanner + port) so a title rename cannot break
+/// the chain silently.
+const KASA_CONTROL_PORT: u16 = 9999;
+const AVR_CONTROL_PORT: u16 = 23;
+
 /// Builds attack paths from five fixed finding patterns.
 /// Paths 1, 3 and 4 chain findings on the same device IP; path 2 matches
 /// network-wide; path 5 chains one device at a time on verified open control.
@@ -252,14 +258,14 @@ fn open_control_paths(findings: &[Finding]) -> Vec<AttackPath> {
         };
 
         // Cite the host's open-control-plane finding when one exists: the
-        // kasa/credentials verdicts the actuation probe demonstrated.
+        // kasa/credentials verdicts the actuation probe demonstrated. On
+        // EP40-class devices the firmware CVE finding replaces the control
+        // finding and is cited instead.
         let open_ctrl = findings.iter().find(|f| {
             f.affected_ip == Some(ip)
                 && f.id != act.id
-                && ((f.scanner == "kasa"
-                    && f.title.contains("accepts unauthenticated local control"))
-                    || (f.scanner == "credentials"
-                        && f.title.contains("control port open without authentication")))
+                && ((f.scanner == "kasa" && f.affected_port == Some(KASA_CONTROL_PORT))
+                    || (f.scanner == "credentials" && f.affected_port == Some(AVR_CONTROL_PORT)))
         });
 
         let mut steps = Vec::new();
@@ -451,6 +457,41 @@ mod tests {
         )
         .with_ip(ip)
         .with_port(9999)
+    }
+
+    fn denon_control_port(ip: IpAddr) -> Finding {
+        Finding::new(
+            "credentials",
+            &format!("Denon/Marantz receiver control port open without authentication on {ip}:23"),
+            "desc",
+            Severity::Medium,
+        )
+        .with_ip(ip)
+        .with_port(23)
+    }
+
+    #[test]
+    fn open_control_path_chains_the_credentials_verdict() {
+        let act = actuation(HOST_A, Severity::Medium, Confidence::Confirmed);
+        let open = denon_control_port(HOST_A);
+        let paths = generate_attack_paths(&[act.clone(), open.clone()]);
+        let matched = by_name(&paths, &format!("Open LAN control: {HOST_A}"));
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].finding_ids, vec![open.id, act.id]);
+        assert_eq!(matched[0].steps.len(), 2);
+    }
+
+    #[test]
+    fn open_control_path_matches_on_scanner_and_port_not_title() {
+        // The citation must survive any wording: only scanner + port match.
+        let act = actuation(HOST_A, Severity::High, Confidence::Confirmed);
+        let mut open = kasa_open_control(HOST_A);
+        open.title = "wording no current title uses".to_owned();
+        let paths = generate_attack_paths(&[act.clone(), open.clone()]);
+        let matched = by_name(&paths, &format!("Open LAN control: {HOST_A}"));
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].finding_ids, vec![open.id, act.id]);
+        assert_eq!(matched[0].steps[0].title, open.title);
     }
 
     #[test]
