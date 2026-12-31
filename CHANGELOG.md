@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- The terminal report gains an "Attack paths" section (path name, severity,
+  step chain) between accepted risk and priority actions, shown when paths
+  are generated (`--attack-paths`). Generated paths now come back
+  worst-first (stable sort by severity), so the CLI, TUI and JSON export
+  all list the most severe chains first.
 - Linux WiFi reads fall back to NetworkManager's CLI when wireless-tools is
   absent or sees nothing: `scan_wifi_networks` and the current-network read
   now work on hosts with nmcli but no iwconfig. nmcli's signal percentage is

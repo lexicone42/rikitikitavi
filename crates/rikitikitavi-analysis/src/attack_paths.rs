@@ -16,6 +16,8 @@ const AVR_CONTROL_PORT: u16 = 23;
 /// Builds attack paths from five fixed finding patterns.
 /// Paths 1, 3 and 4 chain findings on the same device IP; path 2 matches
 /// network-wide; path 5 chains one device at a time on verified open control.
+///
+/// Paths come back worst-first (stable sort by severity).
 pub fn generate_attack_paths(findings: &[Finding]) -> Vec<AttackPath> {
     tracing::info!(findings_count = findings.len(), "generating attack paths");
     let mut paths = Vec::new();
@@ -43,6 +45,8 @@ pub fn generate_attack_paths(findings: &[Finding]) -> Vec<AttackPath> {
 
     paths.extend(open_control_paths(findings));
 
+    // Worst first; the stable sort keeps generation order within a severity.
+    paths.sort_by_key(|p| std::cmp::Reverse(p.severity));
     paths
 }
 
@@ -468,6 +472,21 @@ mod tests {
         )
         .with_ip(ip)
         .with_port(23)
+    }
+
+    #[test]
+    fn paths_come_back_worst_first() {
+        // High before Medium; within a severity the stable sort keeps
+        // generation order — open-control paths follow the findings' input
+        // order, so HOST_B's Medium path stays ahead of HOST_A's.
+        let high = actuation(HOST_A, Severity::High, Confidence::Confirmed);
+        let medium_a = actuation(HOST_A, Severity::Medium, Confidence::Confirmed);
+        let medium_b = actuation(HOST_B, Severity::Medium, Confidence::Confirmed);
+        let paths = generate_attack_paths(&[medium_b, medium_a, high]);
+        assert_eq!(paths.len(), 3);
+        assert_eq!(paths[0].severity, Severity::High);
+        assert_eq!(paths[1].name, format!("Open LAN control: {HOST_B}"));
+        assert_eq!(paths[2].name, format!("Open LAN control: {HOST_A}"));
     }
 
     #[test]

@@ -1194,6 +1194,25 @@ fn print_cli_report(results: &rikitikitavi_models::ScanResults) -> std::io::Resu
         out!();
     }
 
+    if !results.attack_paths.is_empty() {
+        out!(
+            "  Attack paths ({}), worst first:",
+            results.attack_paths.len()
+        );
+        out!();
+        for p in &results.attack_paths {
+            out!(
+                "    [{:8}] {} ({} step(s))",
+                p.severity,
+                p.name,
+                p.steps.len()
+            );
+            let chain: Vec<_> = p.steps.iter().map(|s| s.title.as_str()).collect();
+            out!("              {}", chain.join(" → "));
+        }
+        out!();
+    }
+
     if !results.priority_actions.is_empty() {
         out!("  Top {} Priority Actions:", results.priority_actions.len());
         out!();
