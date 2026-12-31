@@ -81,32 +81,38 @@ fn try_airport_scan() -> Option<Vec<WifiNetwork>> {
 #[cfg(target_os = "linux")]
 #[allow(clippy::unnecessary_wraps)]
 fn scan_wifi_platform() -> Result<Vec<WifiNetwork>> {
-    let output = std::process::Command::new("iwconfig").output();
-    match output {
-        Ok(out) if out.status.success() => {
-            let contents = String::from_utf8_lossy(&out.stdout);
-            let mut networks = parse_iwconfig_output(&contents);
+    // wireless-tools first; when it is absent or sees nothing, fall back to
+    // NetworkManager's CLI.
+    if let Some(networks) = try_iwconfig_scan()
+        && !networks.is_empty()
+    {
+        return Ok(networks);
+    }
+    Ok(try_nmcli_scan())
+}
 
-            // `iwlist scan` needs root but may return cached results.
-            if let Ok(scan_out) = std::process::Command::new("iwlist").args(["scan"]).output()
-                && scan_out.status.success()
-            {
-                let scan_contents = String::from_utf8_lossy(&scan_out.stdout);
-                let scanned = parse_iwlist_output(&scan_contents);
-                for net in scanned {
-                    if !networks.iter().any(|n| n.bssid == net.bssid) {
-                        networks.push(net);
-                    }
-                }
+#[cfg(target_os = "linux")]
+fn try_iwconfig_scan() -> Option<Vec<WifiNetwork>> {
+    let out = std::process::Command::new("iwconfig").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let contents = String::from_utf8_lossy(&out.stdout);
+    let mut networks = parse_iwconfig_output(&contents);
+
+    // `iwlist scan` needs root but may return cached results.
+    if let Ok(scan_out) = std::process::Command::new("iwlist").args(["scan"]).output()
+        && scan_out.status.success()
+    {
+        let scan_contents = String::from_utf8_lossy(&scan_out.stdout);
+        let scanned = parse_iwlist_output(&scan_contents);
+        for net in scanned {
+            if !networks.iter().any(|n| n.bssid == net.bssid) {
+                networks.push(net);
             }
-
-            Ok(networks)
-        }
-        _ => {
-            tracing::debug!("iwconfig not available");
-            Ok(Vec::new())
         }
     }
+    Some(networks)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -154,15 +160,55 @@ fn current_wifi_platform() -> Result<Option<WifiNetwork>> {
 #[cfg(target_os = "linux")]
 #[allow(clippy::unnecessary_wraps)]
 fn current_wifi_platform() -> Result<Option<WifiNetwork>> {
-    let output = std::process::Command::new("iwconfig").output();
-    match output {
-        Ok(out) if out.status.success() => {
-            let contents = String::from_utf8_lossy(&out.stdout);
-            let networks = parse_iwconfig_output(&contents);
-            Ok(networks.into_iter().next())
-        }
-        _ => Ok(None),
+    if let Some(network) = try_iwconfig_current() {
+        return Ok(Some(network));
     }
+    Ok(try_nmcli_current())
+}
+
+#[cfg(target_os = "linux")]
+fn try_iwconfig_current() -> Option<WifiNetwork> {
+    let out = std::process::Command::new("iwconfig").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let contents = String::from_utf8_lossy(&out.stdout);
+    parse_iwconfig_output(&contents).into_iter().next()
+}
+
+/// `nmcli -t` output of the visible networks: `ACTIVE,SSID,BSSID,CHAN,FREQ,
+/// SIGNAL,SECURITY`, one line per network.
+#[cfg(target_os = "linux")]
+fn nmcli_dev_wifi_output() -> Option<String> {
+    let out = std::process::Command::new("nmcli")
+        .args([
+            "-t",
+            "-f",
+            "ACTIVE,SSID,BSSID,CHAN,FREQ,SIGNAL,SECURITY",
+            "dev",
+            "wifi",
+        ])
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[cfg(target_os = "linux")]
+fn try_nmcli_scan() -> Vec<WifiNetwork> {
+    nmcli_dev_wifi_output().map_or_else(
+        || {
+            tracing::debug!("nmcli not available");
+            Vec::new()
+        },
+        |out| parse_nmcli_wifi_output(&out),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn try_nmcli_current() -> Option<WifiNetwork> {
+    nmcli_dev_wifi_output().and_then(|out| nmcli_current(&out))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -272,7 +318,7 @@ fn parse_profiler_network_entries(section: &str, _is_current: bool) -> Vec<WifiN
                  bssid: &mut String,
                  nets: &mut Vec<WifiNetwork>| {
         if let Some(ssid) = name.take() {
-            let encryption = classify_profiler_security(security);
+            let encryption = classify_security_text(security);
             let hidden = ssid.is_empty();
             nets.push(WifiNetwork {
                 ssid: if hidden { "<hidden>".to_owned() } else { ssid },
@@ -366,10 +412,94 @@ fn parse_profiler_network_entries(section: &str, _is_current: bool) -> Vec<WifiN
     networks
 }
 
-/// Classify a `system_profiler` Security string, e.g. "WPA2 Personal",
-/// "WPA/WPA2 Personal", "WPA3 Personal", "WPA2 Enterprise", "WEP", "None".
-#[cfg(any(target_os = "macos", test))]
-fn classify_profiler_security(security: &str) -> WifiEncryption {
+/// Split one terse (`-t`) nmcli line on unescaped `:`; `\:` is a literal
+/// colon inside a value (BSSIDs).
+#[cfg(any(target_os = "linux", test))]
+fn split_nmcli_fields(line: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut current = String::new();
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                }
+            }
+            ':' => fields.push(std::mem::take(&mut current)),
+            _ => current.push(c),
+        }
+    }
+    fields.push(current);
+    fields
+}
+
+/// Build a network from the seven terse fields
+/// `ACTIVE,SSID,BSSID,CHAN,FREQ,SIGNAL,SECURITY`.
+///
+/// nmcli reports signal as a percentage (0–100); the dBm figure approximates
+/// it (0% ≈ −100, 100% ≈ −50). FREQ carries a unit ("5805 MHz"); when it
+/// does not parse, the channel derives the frequency.
+#[cfg(any(target_os = "linux", test))]
+fn nmcli_network(fields: &[String; 7]) -> WifiNetwork {
+    let [_active, ssid, bssid, chan, freq, signal, security] = fields;
+    let hidden = ssid.is_empty();
+    let channel: u32 = chan.parse().unwrap_or(0);
+    let frequency_mhz: u32 = freq
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>()
+        .parse()
+        .unwrap_or_else(|_| channel_to_frequency(channel));
+    let signal_strength_dbm = signal
+        .parse::<i32>()
+        .map_or(0, |pct| pct.clamp(0, 100) / 2 - 100);
+    WifiNetwork {
+        ssid: if hidden {
+            "<hidden>".to_owned()
+        } else {
+            ssid.clone()
+        },
+        bssid: bssid.clone(),
+        channel,
+        frequency_mhz,
+        signal_strength_dbm,
+        encryption: classify_security_text(security),
+        wps_enabled: security.contains("WPS"),
+        hidden,
+    }
+}
+
+/// Parse `nmcli ... dev wifi` terse output: one network per line.
+#[cfg(any(target_os = "linux", test))]
+fn parse_nmcli_wifi_output(contents: &str) -> Vec<WifiNetwork> {
+    contents
+        .lines()
+        .filter_map(|line| <[String; 7]>::try_from(split_nmcli_fields(line)).ok())
+        .map(|fields| nmcli_network(&fields))
+        .collect()
+}
+
+/// The `ACTIVE=yes` network of the same output, if any.
+#[cfg(any(target_os = "linux", test))]
+fn nmcli_current(contents: &str) -> Option<WifiNetwork> {
+    for line in contents.lines() {
+        let Ok(fields) = <[String; 7]>::try_from(split_nmcli_fields(line)) else {
+            continue;
+        };
+        if fields[0] != "yes" {
+            continue;
+        }
+        return Some(nmcli_network(&fields));
+    }
+    None
+}
+
+/// Classify a security string, e.g. "WPA2 Personal", "WPA/WPA2 Personal",
+/// "WPA3 Personal", "WPA2 Enterprise", "WEP", "None", or an nmcli
+/// "WPA2 WPA3" capability list.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn classify_security_text(security: &str) -> WifiEncryption {
     let upper = security.to_uppercase();
     if upper.contains("WPA3") && upper.contains("ENTERPRISE") {
         WifiEncryption::Wpa3Enterprise
@@ -720,7 +850,7 @@ fn parse_iwlist_output(contents: &str) -> Vec<WifiNetwork> {
 }
 
 /// Convert a `WiFi` channel number to frequency in MHz.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 const fn channel_to_frequency(channel: u32) -> u32 {
     match channel {
         1..=13 => 2407 + channel * 5,
@@ -862,31 +992,31 @@ Wi-Fi:
     }
 
     #[test]
-    fn test_classify_profiler_security() {
+    fn test_classify_security_text() {
         assert_eq!(
-            classify_profiler_security("WPA2 Personal"),
+            classify_security_text("WPA2 Personal"),
             WifiEncryption::Wpa2Psk
         );
         assert_eq!(
-            classify_profiler_security("WPA/WPA2 Personal"),
+            classify_security_text("WPA/WPA2 Personal"),
             WifiEncryption::Wpa2Psk
         );
         assert_eq!(
-            classify_profiler_security("WPA3 Personal"),
+            classify_security_text("WPA3 Personal"),
             WifiEncryption::Wpa3Sae
         );
         assert_eq!(
-            classify_profiler_security("WPA2 Enterprise"),
+            classify_security_text("WPA2 Enterprise"),
             WifiEncryption::Wpa2Enterprise
         );
         assert_eq!(
-            classify_profiler_security("WPA3 Enterprise"),
+            classify_security_text("WPA3 Enterprise"),
             WifiEncryption::Wpa3Enterprise
         );
-        assert_eq!(classify_profiler_security("WEP"), WifiEncryption::Wep);
-        assert_eq!(classify_profiler_security("None"), WifiEncryption::Open);
-        assert_eq!(classify_profiler_security("Open"), WifiEncryption::Open);
-        assert_eq!(classify_profiler_security(""), WifiEncryption::Open);
+        assert_eq!(classify_security_text("WEP"), WifiEncryption::Wep);
+        assert_eq!(classify_security_text("None"), WifiEncryption::Open);
+        assert_eq!(classify_security_text("Open"), WifiEncryption::Open);
+        assert_eq!(classify_security_text(""), WifiEncryption::Open);
     }
 
     // ─── airport tests (fallback parser) ────────────────────────────────
@@ -1017,6 +1147,42 @@ lo        no wireless extensions.
         assert_eq!(networks[0].signal_strength_dbm, -42);
         assert_eq!(networks[0].frequency_mhz, 2437);
         assert_eq!(networks[0].channel, 6);
+    }
+
+    // `nmcli -t -f ACTIVE,SSID,BSSID,CHAN,FREQ,SIGNAL,SECURITY dev wifi`
+    // shape, taken from live output: `\:` escapes the BSSID colons, the
+    // empty SSID is a hidden network, and `yes` marks the current one.
+    const SAMPLE_NMCLI: &str = "\
+yes:orzammar:A2\\:05\\:D6\\:50\\:A0\\:0A:161:5805 MHz:97:WPA2 WPA3
+no:ferelden:9C\\:05\\:D6\\:50\\:A0\\:0A:161:5805 MHz:95:WPA3
+no::A6\\:05\\:D6\\:50\\:A0\\:0A:161:5805 MHz:95:WPA2
+no::1A\\:E8\\:29\\:27\\:13\\:2E:6:2437 MHz:90:WPA2";
+
+    #[test]
+    fn test_parse_nmcli_wifi_output() {
+        let networks = parse_nmcli_wifi_output(SAMPLE_NMCLI);
+        assert_eq!(networks.len(), 4);
+
+        assert_eq!(networks[0].ssid, "orzammar");
+        assert_eq!(networks[0].bssid, "A2:05:D6:50:A0:0A");
+        assert_eq!(networks[0].channel, 161);
+        assert_eq!(networks[0].frequency_mhz, 5805);
+        // 97% approximated: 97 / 2 - 100 = -52.
+        assert_eq!(networks[0].signal_strength_dbm, -52);
+        assert_eq!(networks[0].encryption, WifiEncryption::Wpa3Sae);
+        assert!(!networks[0].hidden);
+
+        assert!(networks[2].hidden);
+        assert_eq!(networks[2].ssid, "<hidden>");
+        assert_eq!(networks[3].channel, 6);
+        assert_eq!(networks[3].frequency_mhz, 2437);
+    }
+
+    #[test]
+    fn test_nmcli_current_picks_the_active_line() {
+        let current = nmcli_current(SAMPLE_NMCLI).expect("active network");
+        assert_eq!(current.ssid, "orzammar");
+        assert!(nmcli_current("no:a:b:1:2 GHz:50:WPA2").is_none());
     }
 
     const SAMPLE_IWLIST: &str = "\

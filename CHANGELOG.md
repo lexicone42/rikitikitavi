@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Linux WiFi reads fall back to NetworkManager's CLI when wireless-tools is
+  absent or sees nothing: `scan_wifi_networks` and the current-network read
+  now work on hosts with nmcli but no iwconfig. nmcli's signal percentage is
+  approximated to dBm (0% ≈ −100, 100% ≈ −50); hidden networks parse as
+  `<hidden>`; the security classifier is shared with the macOS path and
+  renamed `classify_security_text`.
 - Scan comparison tracks devices whose IP moved between scans (MAC-matched):
   `ScanDiff` gains `ip_changed_devices`, the terminal report lists new and
   disappeared devices and a "Moved leases" section (`old -> new` plus label),
