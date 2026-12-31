@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Attack paths gain an internet exposure rule: each port the exposure
+  scanner grades as forwarded to the internet (High; hairpin NAT is Info
+  and does not fire) becomes an "Internet exposure: port N (service)" path
+  chaining to the scan's strongest internal evidence for that port
+  (severity, then IP, then title — deterministic across scans), or stands
+  as a single step when the scan holds none.
 - Attack paths gain a wireless entry rule: every open or WEP WiFi network
   (the wifi scanner's Critical grades) becomes a one-step entry path —
   "Wireless entry: \<ssid\>" — citing the network finding. The SSID comes

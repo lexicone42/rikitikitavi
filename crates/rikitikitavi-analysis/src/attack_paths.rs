@@ -13,13 +13,14 @@ use uuid::Uuid;
 const KASA_CONTROL_PORT: u16 = 9999;
 const AVR_CONTROL_PORT: u16 = 23;
 
-/// Builds attack paths from six fixed finding patterns.
+/// Builds attack paths from seven fixed finding patterns.
 /// Paths 1, 3 and 4 chain findings on the same device IP; path 2 matches
 /// network-wide; path 5 chains one device at a time on verified open control.
 ///
 /// Path 6 marks each `WiFi` network whose encryption is no barrier (open or
-/// WEP) as an entry point. Paths come back worst-first (stable sort by
-/// severity).
+/// WEP) as an entry point; path 7 chains each internet-forwarded port to the
+/// scan's internal evidence for it. Paths come back worst-first (stable sort
+/// by severity).
 pub fn generate_attack_paths(findings: &[Finding]) -> Vec<AttackPath> {
     tracing::info!(findings_count = findings.len(), "generating attack paths");
     let mut paths = Vec::new();
@@ -47,6 +48,7 @@ pub fn generate_attack_paths(findings: &[Finding]) -> Vec<AttackPath> {
 
     paths.extend(open_control_paths(findings));
     paths.extend(open_wifi_entry_paths(findings));
+    paths.extend(internet_exposure_paths(findings));
 
     // Worst first; the stable sort keeps generation order within a severity.
     paths.sort_by_key(|p| std::cmp::Reverse(p.severity));
@@ -348,6 +350,71 @@ fn open_wifi_entry_paths(findings: &[Finding]) -> Vec<AttackPath> {
                 }],
                 finding_ids: vec![f.id],
             }
+        })
+        .collect()
+}
+
+/// Path 7: internet exposure — a port the exposure scanner grades as
+/// forwarded to the internet (High; hairpin NAT is Info and does not fire)
+/// chains to the scan's internal evidence for what serves that port.
+fn internet_exposure_paths(findings: &[Finding]) -> Vec<AttackPath> {
+    findings
+        .iter()
+        .filter(|f| {
+            f.scanner == "exposure" && f.severity >= Severity::High && f.affected_port.is_some()
+        })
+        .filter_map(|f| {
+            let port = f.affected_port?;
+            // Strongest internal evidence for the port, deterministic across
+            // scans: severity, then IP, then title.
+            let inner = findings
+                .iter()
+                .filter(|g| g.id != f.id && g.affected_port == Some(port))
+                .min_by(|a, b| {
+                    b.severity
+                        .cmp(&a.severity)
+                        .then_with(|| a.affected_ip.cmp(&b.affected_ip))
+                        .then_with(|| a.title.cmp(&b.title))
+                });
+
+            let mut steps = vec![AttackStep {
+                order: 1,
+                title: f.title.clone(),
+                description: "The port forward makes the service reachable from \
+                              the entire internet."
+                    .to_owned(),
+                technique: None,
+                difficulty: AttackDifficulty::Trivial,
+                finding_id: Some(f.id),
+            }];
+            let mut finding_ids = vec![f.id];
+            if let Some(inner) = inner {
+                steps.push(AttackStep {
+                    order: 2,
+                    title: inner.title.clone(),
+                    description: inner.description.clone(),
+                    technique: None,
+                    difficulty: AttackDifficulty::Easy,
+                    finding_id: Some(inner.id),
+                });
+                finding_ids.push(inner.id);
+            }
+
+            let name = f.affected_service.as_deref().map_or_else(
+                || format!("Internet exposure: port {port}"),
+                |s| format!("Internet exposure: port {port} ({s})"),
+            );
+            Some(AttackPath {
+                id: Uuid::new_v4(),
+                name,
+                description: format!(
+                    "Port {port} on the public IP is forwarded to the LAN; any \
+                     internet host reaches the internal service directly."
+                ),
+                severity: f.severity,
+                steps,
+                finding_ids,
+            })
         })
         .collect()
 }
@@ -662,5 +729,97 @@ mod tests {
         );
         let paths = generate_attack_paths(std::slice::from_ref(&odd));
         assert_eq!(by_name(&paths, "Wireless entry").len(), 1);
+    }
+
+    fn forwarded(port: u16, service: Option<&str>) -> Finding {
+        let public_ip: IpAddr = std::net::Ipv4Addr::new(203, 0, 113, 1).into();
+        let mut f = Finding::new(
+            "exposure",
+            &format!("Port {port} (Test) is forwarded to the internet"),
+            "desc",
+            Severity::High,
+        )
+        .with_ip(public_ip)
+        .with_port(port);
+        if let Some(s) = service {
+            f = f.with_service(s);
+        }
+        f
+    }
+
+    #[test]
+    fn internet_exposure_chains_internal_evidence() {
+        let exp = forwarded(8080, Some("HTTP-Alt"));
+        let inner = Finding::new(
+            "http_audit",
+            "Missing CSP on 192.168.1.1:8080",
+            "desc",
+            Severity::Low,
+        )
+        .with_ip(HOST_A)
+        .with_port(8080);
+        let paths = generate_attack_paths(&[exp.clone(), inner.clone()]);
+        let matched = by_name(&paths, "Internet exposure: port 8080 (HTTP-Alt)");
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].finding_ids, vec![exp.id, inner.id]);
+        assert_eq!(matched[0].steps.len(), 2);
+    }
+
+    #[test]
+    fn internet_exposure_hairpin_does_not_fire() {
+        // Hairpin NAT grades Info: not externally exposed, no path.
+        let hairpin = Finding::new(
+            "exposure",
+            "Hairpin NAT on port 22 (SSH) — not externally exposed",
+            "desc",
+            Severity::Info,
+        )
+        .with_port(22);
+        let paths = generate_attack_paths(std::slice::from_ref(&hairpin));
+        assert!(paths.is_empty());
+    }
+
+    #[test]
+    fn internet_exposure_without_internal_evidence_has_one_step() {
+        let exp = forwarded(8443, None);
+        let paths = generate_attack_paths(std::slice::from_ref(&exp));
+        let matched = by_name(&paths, "Internet exposure: port 8443");
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].steps.len(), 1);
+    }
+
+    #[test]
+    fn internet_exposure_cites_strongest_internal_evidence() {
+        // Severity first: the High finding wins over the Medium one.
+        let exp = forwarded(443, Some("HTTPS"));
+        let medium = Finding::new("ports", "Medium on 443", "desc", Severity::Medium)
+            .with_ip(HOST_A)
+            .with_port(443);
+        let high = Finding::new("ssl", "High on 443", "desc", Severity::High)
+            .with_ip(HOST_B)
+            .with_port(443);
+        let paths = generate_attack_paths(&[exp.clone(), medium, high.clone()]);
+        let matched = by_name(&paths, "Internet exposure: port 443 (HTTPS)");
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].finding_ids, vec![exp.id, high.id]);
+    }
+
+    #[test]
+    fn internet_exposure_pick_is_deterministic_on_ties() {
+        // Equal severity and IP: the lower title wins, whatever the order.
+        let exp = forwarded(443, Some("HTTPS"));
+        let title_a = Finding::new("ssl", "A on 443", "desc", Severity::Low)
+            .with_ip(HOST_A)
+            .with_port(443);
+        let title_b = Finding::new("ssl", "B on 443", "desc", Severity::Low)
+            .with_ip(HOST_A)
+            .with_port(443);
+        let paths_ab = generate_attack_paths(&[exp.clone(), title_b.clone(), title_a.clone()]);
+        let paths_ba = generate_attack_paths(&[exp.clone(), title_a.clone(), title_b]);
+        assert_eq!(
+            paths_ab[0].finding_ids, paths_ba[0].finding_ids,
+            "the pick must not depend on input order"
+        );
+        assert_eq!(paths_ab[0].finding_ids, vec![exp.id, title_a.id]);
     }
 }
