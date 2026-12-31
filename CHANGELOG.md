@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- The Hue actuation gate shares its candidate predicate with the `hue`
+  scanner (`is_hue_candidate`, widened to `pub(crate)`) instead of carrying a
+  looser duplicate, so the gate probes exactly the devices the Hue audit
+  targets. Its verdict drops the unverified "/api/config serves any LAN
+  client" claim, moves from `Confirmed` to the default `Probable`, and is
+  labeled `"Hue Bridge"` like the `hue` scanner's own findings. Title
+  unchanged, so fingerprints are unchanged.
 - Denon actuation retries once when the first connection answers nothing: a
   concurrent banner grab can hold the receiver's single control connection
   (port 23 is in the banner scanner's set), and the AVR finding silently

@@ -219,7 +219,7 @@ pub fn build_finding(ip: IpAddr, port: u16, config: &HueConfig, hap_open: bool) 
     }
 }
 
-fn is_hue_candidate(device: &Device) -> bool {
+pub(crate) fn is_hue_candidate(device: &Device) -> bool {
     let vendor = device.vendor.as_deref().unwrap_or("").to_ascii_lowercase();
     vendor.contains("signify")
         || vendor.contains("philips lighting")

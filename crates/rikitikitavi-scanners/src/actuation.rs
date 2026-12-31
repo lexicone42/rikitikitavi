@@ -20,13 +20,13 @@
 
 use async_trait::async_trait;
 use rikitikitavi_core::{Confidence, Perspective, ScanError, Severity};
-use rikitikitavi_models::{Device, Finding, Remediation, ScanContext, config::ScanIntensity};
+use rikitikitavi_models::{Finding, Remediation, ScanContext, config::ScanIntensity};
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use crate::{Scanner, kasa};
+use crate::{Scanner, hue, kasa};
 
 /// Verified-actuation scanner.
 pub struct ActuationScanner;
@@ -414,14 +414,6 @@ fn parse_hue_control_gate(text: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Philips/Signify vendor or a Hue-ish hostname. The bridge identifies
-/// itself through its API response, so a miss here only skips the probe.
-fn is_hue_bridge(device: &Device) -> bool {
-    let vendor = device.vendor.as_deref().unwrap_or("").to_lowercase();
-    let hostname = device.hostname.as_deref().unwrap_or("").to_lowercase();
-    vendor.contains("philips") || vendor.contains("signify") || hostname.contains("hue")
-}
-
 /// The gate-probe URL. IPv6 literals need brackets in the authority.
 fn hue_api_url(ip: IpAddr, port: u16) -> String {
     let scheme = if port == 443 { "https" } else { "http" };
@@ -443,19 +435,17 @@ async fn hue_gate(client: &reqwest::Client, ip: IpAddr, port: u16) -> Option<Fin
             "actuation",
             &format!("Hue bridge light control gated by app-created user on {ip}:{port}"),
             &format!(
-                "The Hue bridge at {ip}:{port} serves /api/config to any LAN client, but \
-                 light state control requires a user created by the companion app: an \
-                 unauthenticated request to /api/{HUE_PROBE_USER}/lights was answered \
-                 with \"{gate}\". A LAN attacker can read the bridge configuration but \
-                 cannot actuate lights without first provisioning a user — control is \
-                 gated, unlike the open Kasa and AVR control planes."
+                "The Hue bridge at {ip}:{port} gates light control behind a user created \
+                 by the companion app: an unauthenticated request to \
+                 /api/{HUE_PROBE_USER}/lights was answered with \"{gate}\". A LAN attacker \
+                 cannot actuate lights until such a user exists — control is gated, \
+                 unlike the open Kasa and AVR control planes."
             ),
             Severity::Info,
         )
-        .with_confidence(Confidence::Confirmed)
         .with_ip(ip)
         .with_port(port)
-        .with_service("http")
+        .with_service("Hue Bridge")
         .with_evidence(format!("GET /api/{HUE_PROBE_USER}/lights -> {gate}"))
         .with_references(refs![HUE_BRIDGE_REF]),
     )
@@ -562,7 +552,7 @@ impl Scanner for ActuationScanner {
             }
 
             if let Some(client) = &hue_client
-                && is_hue_bridge(device)
+                && hue::is_hue_candidate(device)
                 && ports.iter().any(|p| HUE_API_PORTS.contains(p))
             {
                 for port in HUE_API_PORTS {
@@ -616,7 +606,10 @@ pub mod fuzz {
 mod tests {
     use super::*;
     use rikitikitavi_core::NetworkMode;
-    use rikitikitavi_models::device::{OpenPort, PortProtocol};
+    use rikitikitavi_models::{
+        Device,
+        device::{OpenPort, PortProtocol},
+    };
 
     #[test]
     fn denon_power_parses_both_dialects() {
@@ -767,18 +760,6 @@ mod tests {
         // A device with neither reports nothing to toggle.
         let bulb = kasa::parse_sysinfo(r#"{"system":{"get_sysinfo":{"model":"KL130"}}}"#).unwrap();
         assert!(kasa_targets(&bulb).is_empty());
-    }
-
-    #[test]
-    fn hue_bridge_detection() {
-        let mut device = Device::new("192.168.1.169".parse().unwrap());
-        device.vendor = Some("Philips".to_owned());
-        assert!(is_hue_bridge(&device));
-        device.vendor = Some("TP-Link".to_owned());
-        device.hostname = Some("hue-bridge".to_owned());
-        assert!(is_hue_bridge(&device));
-        device.hostname = Some("plant-1".to_owned());
-        assert!(!is_hue_bridge(&device));
     }
 
     #[test]
