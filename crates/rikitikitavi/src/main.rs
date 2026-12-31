@@ -1210,6 +1210,20 @@ fn print_cli_report(results: &rikitikitavi_models::ScanResults) -> std::io::Resu
             let chain: Vec<_> = p.steps.iter().map(|s| s.title.as_str()).collect();
             out!("              {}", chain.join(" → "));
         }
+        let cited: std::collections::HashSet<_> = results
+            .attack_paths
+            .iter()
+            .flat_map(|p| p.finding_ids.iter())
+            .collect();
+        let uncovered = results
+            .findings
+            .iter()
+            .filter(|f| !cited.contains(&f.id) && f.severity >= Severity::Medium)
+            .count();
+        if uncovered > 0 {
+            out!();
+            out!("    {uncovered} actionable finding(s) appear in no path.");
+        }
         out!();
     }
 
