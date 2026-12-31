@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Scan comparison tracks devices whose IP moved between scans (MAC-matched):
+  `ScanDiff` gains `ip_changed_devices`, the terminal report lists new and
+  disappeared devices and a "Moved leases" section (`old -> new` plus label),
+  and a moved lease alone now counts as a change instead of reading as "no
+  changes". The TUI overview notes moved leases; `summary_line` gains a
+  moved-IP count. Devices without a MAC fingerprint by IP, so their moved
+  leases still read as new/disappeared pairs — documented on the type.
 - The Hue actuation gate shares its candidate predicate with the `hue`
   scanner (`is_hue_candidate`, widened to `pub(crate)`) instead of carrying a
   looser duplicate, so the gate probes exactly the devices the Hue audit

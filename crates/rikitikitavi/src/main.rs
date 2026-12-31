@@ -1251,9 +1251,10 @@ fn print_comparison_report(diff: &rikitikitavi_analysis::ScanDiff) -> std::io::R
         diff.severity_changes.len(),
     );
     out!(
-        "  +{} new devices, -{} disappeared",
+        "  +{} new devices, -{} disappeared, {} moved IP",
         diff.new_devices.len(),
         diff.disappeared_devices.len(),
+        diff.ip_changed_devices.len(),
     );
     out!();
 
@@ -1282,6 +1283,51 @@ fn print_comparison_report(diff: &rikitikitavi_analysis::ScanDiff) -> std::io::R
                 sc.old_severity,
                 sc.new_severity,
             );
+        }
+        out!();
+    }
+
+    if !diff.new_devices.is_empty() {
+        out!("  New devices:");
+        let mut devices: Vec<_> = diff.new_devices.iter().collect();
+        devices.sort_by_key(|d| d.ip);
+        for d in devices {
+            let label = device_identity_label(d);
+            if label.is_empty() {
+                out!("    {}", d.ip);
+            } else {
+                out!("    {} {label}", d.ip);
+            }
+        }
+        out!();
+    }
+
+    if !diff.disappeared_devices.is_empty() {
+        out!("  Disappeared:");
+        let mut devices: Vec<_> = diff.disappeared_devices.iter().collect();
+        devices.sort_by_key(|d| d.ip);
+        for d in devices {
+            let label = device_identity_label(d);
+            if label.is_empty() {
+                out!("    {}", d.ip);
+            } else {
+                out!("    {} {label}", d.ip);
+            }
+        }
+        out!();
+    }
+
+    if !diff.ip_changed_devices.is_empty() {
+        out!("  Moved leases:");
+        let mut moved: Vec<_> = diff.ip_changed_devices.iter().collect();
+        moved.sort_by_key(|c| c.old_ip);
+        for c in moved {
+            let label = device_identity_label(&c.device);
+            if label.is_empty() {
+                out!("    {} -> {}", c.old_ip, c.device.ip);
+            } else {
+                out!("    {} -> {} {label}", c.old_ip, c.device.ip);
+            }
         }
         out!();
     }

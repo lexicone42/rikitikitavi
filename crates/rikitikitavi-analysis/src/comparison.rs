@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::net::IpAddr;
 
 use chrono::{DateTime, Utc};
 use rikitikitavi_core::Severity;
@@ -11,6 +12,18 @@ pub struct SeverityChange {
     pub finding: Finding,
     pub old_severity: Severity,
     pub new_severity: Severity,
+}
+
+/// A device present in both scans whose IP changed — a DHCP lease moved.
+///
+/// Matched by fingerprint, so only MAC-matched devices can land here; an
+/// IP-fingerprinted device with a moved lease is a new/disappeared pair.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IpChangedDevice {
+    /// The device as seen in the new scan.
+    pub device: Device,
+    /// The IP the device had in the old scan.
+    pub old_ip: IpAddr,
 }
 
 /// Differences between two scan runs.
@@ -30,6 +43,9 @@ pub struct ScanDiff {
     pub disappeared_devices: Vec<Device>,
     /// Devices present in both scans.
     pub unchanged_devices: Vec<Device>,
+    /// Devices present in both whose IP changed; a refinement of
+    /// `unchanged_devices`, which still contains them.
+    pub ip_changed_devices: Vec<IpChangedDevice>,
     /// When the baseline (old) scan was performed.
     pub baseline_time: Option<DateTime<Utc>>,
     /// When the current (new) scan was performed.
@@ -44,17 +60,20 @@ impl ScanDiff {
             || !self.severity_changes.is_empty()
             || !self.new_devices.is_empty()
             || !self.disappeared_devices.is_empty()
+            || !self.ip_changed_devices.is_empty()
     }
 
     /// Human-readable one-line summary of what changed.
     pub fn summary_line(&self) -> String {
         format!(
-            "+{} new, -{} resolved, {} changed, +{} devices, -{} devices",
+            "+{} new, -{} resolved, {} changed, +{} devices, -{} devices, \
+             {} moved IP",
             self.new_findings.len(),
             self.resolved_findings.len(),
             self.severity_changes.len(),
             self.new_devices.len(),
             self.disappeared_devices.len(),
+            self.ip_changed_devices.len(),
         )
     }
 }
@@ -118,7 +137,22 @@ pub fn diff_scan_results(old: &ScanResults, new: &ScanResults) -> ScanDiff {
         .map(|(_, d)| (*d).clone())
         .collect();
 
+    let ip_changed_devices: Vec<IpChangedDevice> = new_device_map
+        .iter()
+        .filter_map(|(fp, new_dev)| {
+            let old_dev = old_device_map.get(fp)?;
+            if old_dev.ip == new_dev.ip {
+                return None;
+            }
+            Some(IpChangedDevice {
+                device: (*new_dev).clone(),
+                old_ip: old_dev.ip,
+            })
+        })
+        .collect();
+
     ScanDiff {
+        ip_changed_devices,
         new_findings,
         resolved_findings,
         unchanged_findings,
@@ -320,8 +354,42 @@ mod tests {
         };
         assert_eq!(
             diff.summary_line(),
-            "+1 new, -0 resolved, 0 changed, +1 devices, -0 devices"
+            "+1 new, -0 resolved, 0 changed, +1 devices, -0 devices, 0 moved IP"
         );
+    }
+
+    #[test]
+    fn device_ip_change_is_tracked() {
+        // A MAC-matched device that moved lease: an IP change, not a
+        // new/disappeared pair — and a change even with no findings.
+        let old_moved = Device::new(ip("10.0.0.1")).with_mac("aa:bb:cc:dd:ee:ff");
+        let new_moved = Device::new(ip("10.0.0.9")).with_mac("aa:bb:cc:dd:ee:ff");
+        let stayed = Device::new(ip("10.0.0.2")).with_mac("11:22:33:44:55:66");
+        let old = make_results(vec![], vec![old_moved, stayed.clone()]);
+        let new = make_results(vec![], vec![new_moved, stayed]);
+        let diff = diff_scan_results(&old, &new);
+
+        assert!(diff.new_devices.is_empty());
+        assert!(diff.disappeared_devices.is_empty());
+        assert_eq!(diff.ip_changed_devices.len(), 1);
+        assert_eq!(diff.ip_changed_devices[0].old_ip, ip("10.0.0.1"));
+        assert_eq!(diff.ip_changed_devices[0].device.ip, ip("10.0.0.9"));
+        // The moved device stays in unchanged_devices ("present in both").
+        assert_eq!(diff.unchanged_devices.len(), 2);
+        assert!(diff.has_changes());
+    }
+
+    #[test]
+    fn ip_only_devices_move_as_new_and_disappeared() {
+        // No MAC: the fingerprint is the IP, so a moved lease cannot match
+        // and lands as a new/disappeared pair instead.
+        let old = make_results(vec![], vec![Device::new(ip("10.0.0.1"))]);
+        let new = make_results(vec![], vec![Device::new(ip("10.0.0.9"))]);
+        let diff = diff_scan_results(&old, &new);
+
+        assert!(diff.ip_changed_devices.is_empty());
+        assert_eq!(diff.new_devices.len(), 1);
+        assert_eq!(diff.disappeared_devices.len(), 1);
     }
 
     // ── Property-based tests ────────────────────────────────────────
@@ -468,7 +536,8 @@ mod tests {
         }
 
         /// `has_changes()` is false exactly when both scans have the same finding
-        /// fingerprints with equal severities and the same device fingerprints.
+        /// fingerprints with equal severities, the same device fingerprints, and
+        /// no MAC-matched device that changed IP.
         #[test]
         fn prop_has_changes_iff_scans_differ(
             (a_findings, b_findings) in arb_finding_pair(),
@@ -483,12 +552,23 @@ mod tests {
                 .map(|f| (f.fingerprint(), f.severity))
                 .collect();
             let same = a_sev == b_sev && device_fps(&a_devices) == device_fps(&b_devices);
+            // A MAC-matched device keeps its fingerprint but may move IP; that
+            // is a change even when the fingerprint sets agree. Duplicate MACs
+            // collapse in the diff's fingerprint map (last wins), so mirror
+            // that here rather than comparing every pair.
+            let a_by_mac: HashMap<_, _> =
+                a_devices.iter().filter_map(|d| Some((d.mac?, d.ip))).collect();
+            let b_by_mac: HashMap<_, _> =
+                b_devices.iter().filter_map(|d| Some((d.mac?, d.ip))).collect();
+            let mac_moves = a_by_mac
+                .iter()
+                .any(|(mac, ip)| b_by_mac.get(mac).is_some_and(|bip| bip != ip));
 
             let diff = diff_scan_results(
                 &make_results(a_findings, a_devices),
                 &make_results(b_findings, b_devices),
             );
-            prop_assert_eq!(diff.has_changes(), !same);
+            prop_assert_eq!(diff.has_changes(), !same || mac_moves);
         }
 
         /// Diffing a scan against itself produces zero changes.

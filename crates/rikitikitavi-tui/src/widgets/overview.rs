@@ -100,6 +100,9 @@ fn render_risk(frame: &mut Frame, area: Rect, app: &App) {
             diff.new_findings.len(),
             diff.resolved_findings.len()
         ));
+        if !diff.ip_changed_devices.is_empty() {
+            notes.push(format!("{} moved IP", diff.ip_changed_devices.len()));
+        }
     }
     let kev = results.findings.iter().filter(|f| f.is_kev).count();
     if kev > 0 {
