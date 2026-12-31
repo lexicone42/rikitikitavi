@@ -9,10 +9,10 @@ use std::time::Duration;
 /// Default body cap.
 pub const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 
-/// Read an HTTP response body, capped at `max_bytes`, as a lossy UTF-8 string.
+/// Read an HTTP response body, capped at `max_bytes`, as raw bytes.
 ///
 /// Best-effort: a read error mid-stream returns what was collected so far.
-pub async fn read_body_capped(mut resp: Response, max_bytes: usize) -> String {
+pub async fn read_body_capped_bytes(mut resp: Response, max_bytes: usize) -> Vec<u8> {
     let mut buf: Vec<u8> = Vec::new();
     while buf.len() < max_bytes {
         match resp.chunk().await {
@@ -28,7 +28,14 @@ pub async fn read_body_capped(mut resp: Response, max_bytes: usize) -> String {
             Ok(None) | Err(_) => break,
         }
     }
-    String::from_utf8_lossy(&buf).into_owned()
+    buf
+}
+
+/// Read an HTTP response body, capped at `max_bytes`, as a lossy UTF-8 string.
+///
+/// Best-effort: a read error mid-stream returns what was collected so far.
+pub async fn read_body_capped(resp: Response, max_bytes: usize) -> String {
+    String::from_utf8_lossy(&read_body_capped_bytes(resp, max_bytes).await).into_owned()
 }
 
 /// Client for unauthenticated probes. Skips TLS validation; must never carry credentials.

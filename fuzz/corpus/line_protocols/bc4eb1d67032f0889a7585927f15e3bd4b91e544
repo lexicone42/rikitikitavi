@@ -1,0 +1,14 @@
+<?xml versoin="1ervice></spnp/contr</controlURL>
+  
+            </   <service>
+                ><serviceType>$urn:schemas-upnp-org:service:WANIPConnec <//serviceType>
+     +           <controlURL>/upnp/control/WANCommonIFC2</controlURL>
+  
+            </service>
+      @        <service>
+                ><serviceType>urn:schemas-upnp-org:serverviceListice>       </service>
+      @        <service>
+                ><serviceType>urn:schema         </service>
+      @        <service>
+                ><serviceType>urn:schemas-upnp-org:service:WA  </device>
+</root>

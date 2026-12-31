@@ -1,0 +1,16 @@
+RTSP/1.0 4
+w
+SERV e:t
+w
+SERV e:
+SERV e:t
+w
+SERV e:RTSP/1.0 4
+w
+SERV e:t
+w
+SERV e:ts enRTSP/` 11.e
+w
+SERV e:t
+w
+SERV e:Videt

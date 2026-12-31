@@ -7,6 +7,7 @@ fuzz_target!(|data: &[u8]| {
     rtsp::fuzz::response(&text);
     credentials::fuzz::responses(&text);
     printers::fuzz::pjl(&text);
+    printers::fuzz::ipp(data);
     upnp_igd::fuzz::responses(&text);
     let _ = actuation::fuzz::denon_power(&text);
     let _ = actuation::fuzz::denon_volume(&text);

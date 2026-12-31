@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- The printer scanner reads printer identification and firmware over a binary
+  IPP `Get-Printer-Attributes` request on TCP 631 (a new TLV parser, fuzzed
+  under `line_protocols`), narrowed by `requested-attributes` to the model and
+  firmware attributes. HP printers in the HPSBPI04074 series (M478-M479,
+  M453-M454, M304-M305, M404-M405, M428-M429) are compared against the
+  `002_2539E` fix floor: firmware below it raises a Medium credential-exposure
+  finding (CWE-200, CVE-2025-12784 / CVE-2025-12785); firmware at or above it
+  an Info note that the advisory is patched. The firmware string is normalised
+  (alphabetic build prefix dropped, `_` treated as `.`) and compared
+  token-wise. Both findings are new titles, hence new fingerprints. `http_util`
+  gains `read_body_capped_bytes` for binary bodies.
 - Attack paths gain an internet exposure rule: each port the exposure
   scanner grades as forwarded to the internet (High; hairpin NAT is Info
   and does not fire) becomes an "Internet exposure: port N (service)" path
