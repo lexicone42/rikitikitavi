@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- The Synology DSM KEV correlation now requires DSM evidence — TCP 5000/5001
+  open or a NAS detection finding — instead of the vendor string alone, so
+  Synology non-DSM devices (switches, UPS, expansion units; same OUI) no
+  longer carry a "Synology DSM may be affected" finding. SRM routers serve
+  5000 and still pass. Existing titles and fingerprints unchanged.
 - Attack path 5 cites a host's open-control verdict by scanner and port
   (kasa :9999, credentials :23) instead of a title substring, so a title
   rename can no longer break the chain silently. On EP40-class devices,

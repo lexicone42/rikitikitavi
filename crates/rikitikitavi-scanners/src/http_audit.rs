@@ -374,12 +374,44 @@ pub fn correlate_synology_rsync(findings: &[Finding], devices: &[Device]) -> Vec
         .collect()
 }
 
-/// One Medium/Inferred finding per Synology host for CVE-2024-10441
-/// (Synology-SA-24:20, CISA KEV). The DSM build is unknown, so the CVE is
-/// not confirmed.
+/// DSM web ports: HTTP and (usually) HTTPS.
+const DSM_HTTP_PORT: u16 = 5000;
+const DSM_HTTPS_PORT: u16 = 5001;
+
+/// IPs with DSM evidence: TCP 5000/5001 open, or a `classify_nas_ha`
+/// Synology detection finding.
+///
+/// Excludes Synology non-DSM devices (switches, UPS, expansion units, which
+/// share the vendor OUI); SRM routers also serve 5000 and still pass —
+/// nothing at this evidence level tells them apart from a NAS.
+fn dsm_evidence_hosts(findings: &[Finding], devices: &[Device]) -> HashSet<IpAddr> {
+    let by_port = devices
+        .iter()
+        .filter(|d| {
+            d.open_ports.iter().any(|p| {
+                (p.port == DSM_HTTP_PORT || p.port == DSM_HTTPS_PORT)
+                    && p.protocol == PortProtocol::Tcp
+            })
+        })
+        .map(|d| d.ip);
+    let by_finding = findings
+        .iter()
+        .filter(|f| f.scanner == "http_audit" && f.title.starts_with("Synology DSM"))
+        .filter_map(|f| f.affected_ip);
+    by_port.chain(by_finding).collect()
+}
+
+/// One Medium/Inferred finding per Synology host with DSM evidence
+/// (web ports or a NAS detection finding).
+///
+/// For CVE-2024-10441 (Synology-SA-24:20, CISA KEV). The DSM build is
+/// unknown, so the CVE is not confirmed.
 #[must_use]
 pub fn correlate_synology_dsm_kev(findings: &[Finding], devices: &[Device]) -> Vec<Finding> {
-    let mut ips: Vec<IpAddr> = synology_hosts(findings, devices).into_iter().collect();
+    let mut ips: Vec<IpAddr> = synology_hosts(findings, devices)
+        .intersection(&dsm_evidence_hosts(findings, devices))
+        .copied()
+        .collect();
     ips.sort_unstable();
     ips.into_iter()
         .map(|ip| {
@@ -2405,12 +2437,16 @@ mod tests {
     }
 
     #[test]
-    fn dsm_kev_correlation_needs_only_synology() {
+    fn dsm_kev_correlation_needs_synology_and_dsm_evidence() {
         let nas: IpAddr = "192.168.1.220".parse().unwrap();
         let other: IpAddr = "192.168.1.30".parse().unwrap();
+        // A Synology-vendor device without DSM ports (switch, UPS, dock):
+        // same OUI, no web UI — no DSM finding.
+        let switch: IpAddr = "192.168.1.40".parse().unwrap();
         let devices = vec![
             device_on(nas, Some("Synology Incorporated"), &[5000, 5001]),
             device_on(other, Some("Raspberry Pi"), &[80]),
+            device_on(switch, Some("Synology Incorporated"), &[22]),
         ];
         let out = correlate_synology_dsm_kev(&[], &devices);
         assert_eq!(out.len(), 1);
@@ -2437,7 +2473,7 @@ mod tests {
     #[test]
     fn is_correlated_covers_both_synology_findings() {
         let nas: IpAddr = "192.168.1.220".parse().unwrap();
-        let devices = vec![device_on(nas, Some("Synology"), &[873])];
+        let devices = vec![device_on(nas, Some("Synology"), &[873, DSM_HTTP_PORT])];
         let rsync = correlate_synology_rsync(&[], &devices);
         let dsm = correlate_synology_dsm_kev(&[], &devices);
         assert!(is_correlated(&rsync[0]));
