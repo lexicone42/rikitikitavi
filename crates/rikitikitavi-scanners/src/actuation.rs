@@ -303,17 +303,32 @@ async fn denon_cmd(stream: &mut TcpStream, command: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&buffer).into_owned())
 }
 
+/// Connect and read the power state, retrying once on an empty first
+/// response.
+///
+/// A concurrent banner grab (port 23 is in the banner scanner's set) can
+/// hold the receiver's single control connection; the taken connection
+/// answers nothing, so the retry gets a fresh one.
+async fn denon_connect_read_power(addr: SocketAddr) -> Option<(TcpStream, String)> {
+    for _ in 0..2 {
+        let mut stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
+            .await
+            .ok()?
+            .ok()?;
+        let resp = denon_cmd(&mut stream, "PW?").await?;
+        if !resp.is_empty() {
+            return Some((stream, resp));
+        }
+    }
+    None
+}
+
 /// Read → act → re-read → restore → re-read over the receiver's telnet
 /// control protocol. One connection carries the whole exchange: the receiver
 /// accepts a single control connection.
 async fn denon_actuation(ip: IpAddr, port: u16) -> Option<Finding> {
     let addr = SocketAddr::new(ip, port);
-    let mut stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
-        .await
-        .ok()?
-        .ok()?;
-
-    let power_resp = denon_cmd(&mut stream, "PW?").await?;
+    let (mut stream, power_resp) = denon_connect_read_power(addr).await?;
     let initial = parse_denon_power(&power_resp)?;
     let volume = denon_cmd(&mut stream, "MV?")
         .await
@@ -828,10 +843,7 @@ mod tests {
 
     #[tokio::test]
     async fn kasa_actuation_round_trips_on_loopback() {
-        let free = {
-            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            l.local_addr().unwrap().port()
-        };
+        let free = free_loopback_port().await;
         let server = kasa_loopback_on(free, 0).await;
         let ip: IpAddr = "127.0.0.1".parse().unwrap();
         let finding = kasa_actuation(ip, free).await.expect("probe finding");
@@ -878,6 +890,149 @@ mod tests {
         assert_eq!(sink[0].confidence, Confidence::Confirmed);
         // scan() delegates to scan_collecting and agrees with it.
         assert_eq!(scanner.scan(&ctx).await.unwrap().len(), 1);
+        server.abort();
+    }
+
+    /// An ephemeral loopback port; the listener is dropped, freeing the port.
+    async fn free_loopback_port() -> u16 {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        l.local_addr().expect("local addr").port()
+    }
+
+    /// Which power-set dialect a loopback AVR accepts; the other form is
+    /// ignored, as on receivers that predate the keyword dialect.
+    #[derive(Clone, Copy)]
+    enum DenonDialect {
+        Keyword,
+        Numeric,
+    }
+
+    /// A loopback AVR: `PW?` answers with the current power token, `MV?` with
+    /// a fixed volume, and set commands apply only in the accepted dialect.
+    /// Responses are followed by silence — the client's quiet-line loop ends
+    /// each one. `hold_first` simulates a concurrent banner grab: the first
+    /// connection accepts but never answers.
+    async fn denon_loopback_on(
+        port: u16,
+        initial_token: &'static str,
+        dialect: DenonDialect,
+        hold_first: bool,
+    ) -> tokio::task::JoinHandle<()> {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+            .await
+            .expect("bind loopback");
+        let state = std::sync::Arc::new(std::sync::Mutex::new(initial_token.to_owned()));
+        let mut connections = 0u32;
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                let state = std::sync::Arc::clone(&state);
+                let hold = hold_first && connections == 0;
+                connections += 1;
+                tokio::spawn(serve_denon_connection(sock, state, dialect, hold));
+            }
+        })
+    }
+
+    /// One loopback AVR connection: hold-and-discard, or the command loop.
+    async fn serve_denon_connection(
+        mut sock: tokio::net::TcpStream,
+        state: std::sync::Arc<std::sync::Mutex<String>>,
+        dialect: DenonDialect,
+        hold: bool,
+    ) {
+        if hold {
+            let mut sink = [0u8; 64];
+            while let Ok(n) = sock.read(&mut sink).await {
+                if n == 0 {
+                    break;
+                }
+            }
+            return;
+        }
+        loop {
+            let mut line = Vec::new();
+            while line.len() < 64 {
+                let mut byte = [0u8; 1];
+                match sock.read(&mut byte).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => {}
+                }
+                if byte[0] == b'\r' {
+                    break;
+                }
+                line.push(byte[0]);
+            }
+            let resp = match String::from_utf8_lossy(&line).as_ref() {
+                "PW?" => state.lock().expect("state").clone(),
+                "MV?" => "MV425".to_owned(),
+                other => {
+                    let accepted = matches!(
+                        (dialect, other),
+                        (DenonDialect::Keyword, "PWON" | "PWSTANDBY")
+                            | (DenonDialect::Numeric, "PW01" | "PW00")
+                    );
+                    if accepted {
+                        *state.lock().expect("state") = other.to_owned();
+                    }
+                    // No ack for sets: the client re-reads the state.
+                    continue;
+                }
+            };
+            if sock.write_all(resp.as_bytes()).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn denon_actuation_round_trips_on_loopback() {
+        let free = free_loopback_port().await;
+        let server = denon_loopback_on(free, "PWSTANDBY", DenonDialect::Keyword, false).await;
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let finding = denon_actuation(ip, free).await.expect("probe finding");
+        assert_eq!(finding.confidence, Confidence::Confirmed);
+        let evidence = finding.evidence.unwrap_or_default();
+        assert!(
+            evidence.contains("power Standby->On (restored)"),
+            "{evidence}"
+        );
+        assert!(evidence.contains("volume MV425"), "{evidence}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn denon_actuation_falls_back_to_the_numeric_dialect() {
+        // A receiver that ignores the keyword form: the set loop must fall
+        // through to PW01/PW00 for both the flip and the restore.
+        let free = free_loopback_port().await;
+        let server = denon_loopback_on(free, "PW00", DenonDialect::Numeric, false).await;
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let finding = denon_actuation(ip, free).await.expect("probe finding");
+        assert_eq!(finding.confidence, Confidence::Confirmed);
+        let evidence = finding.evidence.unwrap_or_default();
+        assert!(
+            evidence.contains("power Standby->On (restored)"),
+            "{evidence}"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn denon_actuation_retries_when_the_first_connection_is_taken() {
+        // The first connection answers nothing (a banner grab holds it); the
+        // retry connection completes the exchange.
+        let free = free_loopback_port().await;
+        let server = denon_loopback_on(free, "PWON", DenonDialect::Keyword, true).await;
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let finding = denon_actuation(ip, free).await.expect("probe finding");
+        assert_eq!(finding.confidence, Confidence::Confirmed);
+        let evidence = finding.evidence.unwrap_or_default();
+        assert!(
+            evidence.contains("power On->Standby (restored)"),
+            "{evidence}"
+        );
         server.abort();
     }
 

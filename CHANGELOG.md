@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Denon actuation retries once when the first connection answers nothing: a
+  concurrent banner grab can hold the receiver's single control connection
+  (port 23 is in the banner scanner's set), and the AVR finding silently
+  never fired. Adds loopback I/O tests for the AVR probe — keyword and
+  numeric set dialects, the quiet-line response loop, restore, and the
+  retry — mirroring the Kasa loopback tests.
 - The Synology DSM KEV correlation now requires DSM evidence — TCP 5000/5001
   open or a NAS detection finding — instead of the vendor string alone, so
   Synology non-DSM devices (switches, UPS, expansion units; same OUI) no
