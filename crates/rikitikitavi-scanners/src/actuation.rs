@@ -494,12 +494,21 @@ impl Scanner for ActuationScanner {
     }
 
     async fn scan(&self, ctx: &ScanContext) -> Result<Vec<Finding>, ScanError> {
-        tracing::info!("running verified-actuation scan");
         let mut findings = Vec::new();
+        self.scan_collecting(ctx, &mut findings).await?;
+        Ok(findings)
+    }
+
+    async fn scan_collecting(
+        &self,
+        ctx: &ScanContext,
+        sink: &mut Vec<Finding>,
+    ) -> Result<(), ScanError> {
+        tracing::info!("running verified-actuation scan");
 
         if !ctx.config.intensity.at_least(ScanIntensity::Active) {
             tracing::info!("skipping actuation scan in quick scan mode");
-            return Ok(findings);
+            return Ok(());
         }
 
         let exclusions = ctx
@@ -516,6 +525,8 @@ impl Scanner for ActuationScanner {
             tracing::warn!("could not build the Hue probe client; skipping Hue gate");
         }
 
+        // Findings are pushed per device as each probe completes, so a budget
+        // overrun keeps the devices that finished instead of none.
         for device in &ctx.discovered_devices {
             if exclusions.excludes_device(device) {
                 continue;
@@ -525,14 +536,14 @@ impl Scanner for ActuationScanner {
             if ports.contains(&KASA_PORT)
                 && let Some(finding) = kasa_actuation(device.ip, KASA_PORT).await
             {
-                findings.push(finding);
+                sink.push(finding);
             }
 
             if ports.contains(&AVR_PORT)
                 && crate::credentials::is_denon_marantz_avr(device)
                 && let Some(finding) = denon_actuation(device.ip, AVR_PORT).await
             {
-                findings.push(finding);
+                sink.push(finding);
             }
 
             if let Some(client) = &hue_client
@@ -544,15 +555,15 @@ impl Scanner for ActuationScanner {
                         continue;
                     }
                     if let Some(finding) = hue_gate(client, device.ip, *port).await {
-                        findings.push(finding);
+                        sink.push(finding);
                         break;
                     }
                 }
             }
         }
 
-        tracing::info!(findings_count = findings.len(), "actuation scan complete");
-        Ok(findings)
+        tracing::info!(findings_count = sink.len(), "actuation scan complete");
+        Ok(())
     }
 
     fn estimated_duration_secs(&self) -> u64 {
@@ -589,6 +600,8 @@ pub mod fuzz {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rikitikitavi_core::NetworkMode;
+    use rikitikitavi_models::device::{OpenPort, PortProtocol};
 
     #[test]
     fn denon_power_parses_both_dialects() {
@@ -760,6 +773,112 @@ mod tests {
         let info = kasa::parse_sysinfo(text).expect("sysinfo");
         assert_eq!(info.relay_state, Some(0));
         assert!(info.switches_mains);
+    }
+
+    /// A loopback Kasa device: each new connection gets one framed exchange.
+    /// `get_sysinfo` reports the current relay state; `set_relay_state` updates
+    /// it and echoes an ack (the probe re-reads instead of trusting the ack).
+    async fn kasa_loopback_on(port: u16, initial: u8) -> tokio::task::JoinHandle<()> {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+            .await
+            .expect("bind loopback");
+        let state = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(initial));
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let state = std::sync::Arc::clone(&state);
+                tokio::spawn(async move {
+                    let mut len = [0u8; 4];
+                    if sock.read_exact(&mut len).await.is_err() {
+                        return;
+                    }
+                    let n = usize::try_from(u32::from_be_bytes(len)).unwrap_or(usize::MAX);
+                    let mut body = vec![0u8; n];
+                    if sock.read_exact(&mut body).await.is_err() {
+                        return;
+                    }
+                    let request = String::from_utf8_lossy(&kasa::decrypt(&body)).into_owned();
+                    let set_state = serde_json::from_str::<serde_json::Value>(&request)
+                        .ok()
+                        .and_then(|v| {
+                            v["system"]["set_relay_state"]["state"]
+                                .as_u64()
+                                .or_else(|| v["system"]["set_relay_state"]["relay_state"].as_u64())
+                        });
+                    let response = set_state.map_or_else(
+                        || {
+                            let cur = state.load(std::sync::atomic::Ordering::SeqCst);
+                            format!(
+                                r#"{{"system":{{"get_sysinfo":{{"relay_state":{cur},"model":"HS103(US)"}}}}}}"#
+                            )
+                        },
+                        |new| {
+                            state.store(
+                                u8::try_from(new).unwrap_or_default(),
+                                std::sync::atomic::Ordering::SeqCst,
+                            );
+                            format!(r#"{{"system":{{"set_relay_state":{{"state":{new}}}}}}}"#)
+                        },
+                    );
+                    let _ = sock.write_all(&kasa::frame(&response)).await;
+                    let _ = sock.flush().await;
+                });
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn kasa_actuation_round_trips_on_loopback() {
+        let free = {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let server = kasa_loopback_on(free, 0).await;
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let finding = kasa_actuation(ip, free).await.expect("probe finding");
+        assert_eq!(finding.confidence, Confidence::Confirmed);
+        let evidence = finding.evidence.unwrap_or_default();
+        assert!(
+            evidence.contains("relay_state 0->1; restored"),
+            "{evidence}"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn scan_collecting_streams_per_device() {
+        let server = kasa_loopback_on(KASA_PORT, 0).await;
+        let mut plug = Device::new("127.0.0.1".parse().unwrap());
+        plug.open_ports.push(OpenPort {
+            port: KASA_PORT,
+            protocol: PortProtocol::Tcp,
+            service: None,
+            version: None,
+            banner: None,
+        });
+        let mut idle = Device::new("127.0.0.2".parse().unwrap());
+        idle.open_ports.push(OpenPort {
+            port: 22,
+            protocol: PortProtocol::Tcp,
+            service: None,
+            version: None,
+            banner: None,
+        });
+        let ctx = ScanContext {
+            target_network: None,
+            gateway: None,
+            perspective: Perspective::Unauthenticated,
+            network_mode: NetworkMode::Auto,
+            config: rikitikitavi_models::ScanConfig::default(),
+            discovered_devices: vec![plug, idle],
+        };
+        let scanner = ActuationScanner;
+        let mut sink = Vec::new();
+        scanner.scan_collecting(&ctx, &mut sink).await.unwrap();
+        assert_eq!(sink.len(), 1, "only the Kasa device produces a finding");
+        assert_eq!(sink[0].confidence, Confidence::Confirmed);
+        // scan() delegates to scan_collecting and agrees with it.
+        assert_eq!(scanner.scan(&ctx).await.unwrap().len(), 1);
+        server.abort();
     }
 
     #[test]

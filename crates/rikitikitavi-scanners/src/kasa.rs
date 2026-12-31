@@ -58,7 +58,7 @@ fn encrypt(plain: &[u8]) -> Vec<u8> {
 }
 
 /// Decrypt the XOR autokey stream: each ciphertext byte becomes the next key.
-fn decrypt(cipher: &[u8]) -> Vec<u8> {
+pub(crate) fn decrypt(cipher: &[u8]) -> Vec<u8> {
     let mut key = INITIAL_KEY;
     cipher
         .iter()

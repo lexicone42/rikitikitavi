@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- The `actuation` scanner streams findings per device (`scan_collecting`
+  override, the hue idiom): if its budget (4× the estimate, 240 s here) runs
+  out mid-scan, the devices that finished keep their findings instead of the
+  whole result being discarded. Adds I/O-level loopback tests for the Kasa
+  probe (framed request/response server) and a per-device streaming test.
+  Titles and fingerprints unchanged.
 - Actuation fixes from the code-review panel: the restore guarantee is now
   honest — findings are Confirmed only when the post-restore re-read shows the
   original state (Probable otherwise); the AVR probe attempts restore on every
